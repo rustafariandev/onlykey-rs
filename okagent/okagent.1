@@ -53,6 +53,15 @@ okagent \- SSH agent backed by an OnlyKey hardware token
 .YS
 .SY okagent
 .RI [ options ]
+.B git
+.RB [ \-\-pubkey\-file
+.IR file ]
+.RB [ \-i
+.IR identity .\|.\|.]
+.RI [ git-arg .\|.\|.]
+.YS
+.SY okagent
+.RI [ options ]
 .B ssh
 .RB [ \-\-pubkey\-file
 .IR file ]
@@ -418,6 +427,29 @@ but runs
 .I /bin/sh
 if unset).
 .TP
+.BI git " " [ git-arg \fR.\|.\|.]
+Like
+.BR "run \-\- git" ,
+with every argument after okagent's own options passed to
+.BR git (1).
+It takes no positional identities: the keys are the
+.B \-i
+identities, else the configuration file's entries, else the comments of the
+.B \-\-pubkey\-file
+keys, else
+.BR git@github.com ,
+to which
+.B \-\-curve
+and
+.B \-\-slot
+then apply.
+Give okagent's options first, since the first argument okagent does not
+know starts git's, so the
+.B \-i
+in
+.B "okagent git log \-i"
+is git's.
+.TP
 .BI ssh " identity " [ ssh-arg \fR.\|.\|.]
 Derive the identity's key and run
 .BR ssh (1)
@@ -747,6 +779,11 @@ comments of the
 .B \-\-pubkey\-file
 keys) instead of replacing it.
 For
+.BR git ,
+which takes no positional identities, the
+.B \-i
+identities replace that list.
+For
 .B ssh
 and
 .BR mosh ,
@@ -1059,9 +1096,10 @@ means the rule is missing.
 .SH EXIT STATUS
 .B okagent
 exits 0 on success and 1 on error.
-.B run
-and
+.BR run ,
 .B shell
+and
+.B git
 exit with the status of the command they ran, or 128 if it was killed by a
 signal;
 .B ssh
@@ -1196,9 +1234,10 @@ and
 .B ssh\-copy\-id
 give their command a temporary one.
 Otherwise
-.B run
-and
+.BR run ,
 .B shell
+and
+.B git
 set
 .B GIT_SSH
 to Windows' OpenSSH, unless

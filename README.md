@@ -75,6 +75,7 @@ from the checkout, or copy it to `~/.local/share/man/man1/` to get
 | `okagent pubkey ID...` | Public keys in `authorized_keys` format. |
 | `okagent run ID... -- CMD` | Run a command with a temporary agent in `SSH_AUTH_SOCK` (and `SSH_AGENT_PID`). |
 | `okagent shell ID...` | Start `$SHELL` with a temporary agent. |
+| `okagent git [-i ID]... ARGS` | Run git with a temporary agent; the keys come from `-i`, the config file or `--pubkey-file`, else `git@github.com`. |
 | `okagent ssh ID [ARGS]` | Connect with ssh; the host part of the identity is the destination, and a `:port` suffix is passed as `-p`. `--host` overrides the destination; `-i ID` serves extra keys for forwarding. |
 | `okagent mosh ID [ARGS]` | The same with mosh; its ssh step uses the identity's key. `--host` overrides the destination, and `-i` serves extra keys. |
 | `okagent ssh-copy-id ID [ARGS]` | Install the identity's public key on the host with ssh-copy-id. `--host` overrides the destination. |
@@ -83,7 +84,7 @@ from the checkout, or copy it to `~/.local/share/man/man1/` to get
 An identity is `[user@]host`. Pass `--curve nistp256` for a P-256 key; the
 default is ed25519. Identities can be omitted when the config file lists them,
 or when `--pubkey-file` names them (see below). With no identities from any
-source, `serve`, `run`, `shell` and `pubkey` start with an empty key list: a
+source, `serve`, `run`, `shell`, `git` and `pubkey` start with an empty key list: a
 long-lived agent can then be filled with `ssh-add` (`ssh-add FILE` for a plain
 key, `ssh-add -s [user@]host` for an OnlyKey key) just like a bare
 `ssh-agent`. `ssh`, `mosh` and `ssh-copy-id` still need an identity to know
@@ -310,7 +311,7 @@ okagent pubkey ferris@example.com git@github.com > ~/.ssh/onlykey.pub
 okagent serve --daemon --pubkey-file ~/.ssh/onlykey.pub
 ```
 
-`pubkey`, `run`, `shell`, `serve`, `ssh`, `mosh` and `ssh-copy-id` all accept
+`pubkey`, `run`, `shell`, `git`, `serve`, `ssh`, `mosh` and `ssh-copy-id` all accept
 the flag. The remote commands take a required identity, so for them the file
 only preloads the matching key: `okagent ssh --pubkey-file ~/.ssh/onlykey.pub
 ferris@example.com` hands `ssh` the right key before the device is unlocked.
@@ -322,6 +323,22 @@ add identities on top of the positional, config-file or `--pubkey-file` list
 instead of replacing it. So `okagent serve --pubkey-file keys.pub -i
 extra@example.com` serves the keys named by the file plus `extra@example.com`.
 `--slot` and `--curve` apply to these `-i` identities too.
+
+`okagent git` is short for `okagent run ... -- git`, and every argument after
+okagent's own options goes to git. As it has no positional identities, its
+`-i` identities replace the config-file or `--pubkey-file` list rather than
+adding to it, and without any `-i` it serves that list. When none of these
+names a key, it serves `git@github.com`, to which `--curve` and `--slot` then
+apply:
+
+```sh
+okagent git push                                   # keys from the config file, else git@github.com
+okagent git --slot ECC3 push                       # git@github.com's key stored in ECC3
+okagent git -i git@github.com clone git@github.com:ferris/project.git
+```
+
+Give okagent's options before git's: in `okagent git log -i`, the `-i` is
+git's.
 
 `log-file` (or `--log-file`) appends log output to a file instead of stderr,
 which is where a background agent's messages would otherwise be lost.
@@ -434,7 +451,7 @@ with your user name in place of `USER`. A shortcut in `shell:startup` running
   okagent spots Git Bash and MSYS2 by `MSYSTEM`, unless it was started from
   cmd or PowerShell, which inherit it when opened from Git Bash. From there,
   `serve` prints sh instead of PowerShell, `shell` starts Git Bash's shell
-  rather than `%COMSPEC%`, and `run`, `shell`, `ssh` and `ssh-copy-id` hand
+  rather than `%COMSPEC%`, and `run`, `shell`, `git`, `ssh` and `ssh-copy-id` hand
   their command a Cygwin socket rather than a pipe. An agent on another
   pipe gets a socket named after it, `pipe-work.sock` for `\\.\pipe\work`,
   next to `agent.sock`. In Git Bash, single-quote a pipe name, as in
@@ -443,8 +460,8 @@ with your user name in place of `USER`. A shortcut in `shell:startup` running
   `SSH_AUTH_SOCK=/cygdrive/c/Users/USER/AppData/Local/okagent/agent.sock`
   yourself.
 - **Git from PowerShell or cmd.** Git for Windows runs its bundled `ssh` even
-  from PowerShell, and that `ssh` cannot reach the pipe. `okagent run` and
-  `okagent shell` set `GIT_SSH` to Windows' OpenSSH, unless `GIT_SSH` or
+  from PowerShell, and that `ssh` cannot reach the pipe. `okagent run`,
+  `okagent shell` and `okagent git` set `GIT_SSH` to Windows' OpenSSH, unless `GIT_SSH` or
   `GIT_SSH_COMMAND` is already set. With `okagent serve`, point Git at it
   yourself:
   `git config --global core.sshCommand C:/Windows/System32/OpenSSH/ssh.exe`.

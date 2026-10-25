@@ -133,6 +133,8 @@ pub enum Cmd {
     /// Start $SHELL (%COMSPEC% on Windows, except from Git Bash) with
     /// SSH_AUTH_SOCK and SSH_AGENT_PID set for a temporary agent.
     Shell(ShellArgs),
+    /// Run git with SSH_AUTH_SOCK and SSH_AGENT_PID set for a temporary agent.
+    Git(GitArgs),
     /// Connect with ssh using the identity's key.
     Ssh(SshArgs),
     /// Connect with mosh, whose ssh step uses the identity's key.
@@ -157,6 +159,11 @@ pub struct IdentityArgs {
     /// also names the identities when no other source gives any.
     #[arg(long)]
     pub pubkey_file: Option<PathBuf>,
+
+    /// Identity served when no other source names any; `--curve` and
+    /// `--slot` then apply to it.
+    #[arg(skip)]
+    pub fallback: Option<String>,
 }
 
 /// Positional identities plus extra identities given with `-i`/`--identity`,
@@ -235,6 +242,32 @@ pub struct RunArgs {
     /// Command to run after "--".
     #[arg(last = true, required = true)]
     pub command: Vec<String>,
+
+    #[command(flatten)]
+    pub key: KeyArgs,
+
+    #[command(flatten)]
+    pub agent: AgentArgs,
+}
+
+/// The key `okagent git` serves when no identity is given or configured.
+const GIT_FALLBACK_IDENTITY: &str = "git@github.com";
+
+#[derive(Debug, Args)]
+pub struct GitArgs {
+    /// Identities to serve; repeatable. Defaults to the config file's list,
+    /// then to the comments in the public key file, then to git@github.com.
+    #[arg(short = 'i', long = "identity", value_name = "IDENTITY")]
+    pub identity: Vec<String>,
+
+    /// Exported public keys to serve while the device is absent or locked;
+    /// also names the identities when no other source gives any.
+    #[arg(long)]
+    pub pubkey_file: Option<PathBuf>,
+
+    /// Arguments passed to git.
+    #[arg(trailing_var_arg = true, allow_hyphen_values = true)]
+    pub args: Vec<String>,
 
     #[command(flatten)]
     pub key: KeyArgs,
@@ -408,22 +441,26 @@ impl Context_ {
         additional: &[String],
         preloaded: &[PublicKey],
     ) -> Result<Vec<KeySpec>> {
+        let named = |ids: &[String]| ids.iter().map(|s| self.key(s)).collect::<Result<Vec<_>>>();
         let mut entries = if !args.identity.is_empty() {
-            args.identity
-                .iter()
-                .map(|s| self.key(s))
-                .collect::<Result<Vec<_>>>()?
+            named(&args.identity)?
         } else {
-            if self.slot.is_some() && additional.is_empty() {
-                bail!(
-                    "--slot applies to identities given on the command line; use `slot` in [[identity]] for config entries"
-                );
+            let mut found = self.config.entries(self.curve)?;
+            if found.is_empty() {
+                found = entries_from_keys(preloaded);
             }
-            let from_config = self.config.entries(self.curve)?;
-            if from_config.is_empty() {
-                entries_from_keys(preloaded)
-            } else {
-                from_config
+            match &args.fallback {
+                Some(fallback) if found.is_empty() && additional.is_empty() => {
+                    named(std::slice::from_ref(fallback))?
+                }
+                _ => {
+                    if self.slot.is_some() && additional.is_empty() {
+                        bail!(
+                            "--slot applies to identities given on the command line; use `slot` in [[identity]] for config entries"
+                        );
+                    }
+                    found
+                }
             }
         };
         for identity in additional {
@@ -577,6 +614,20 @@ pub fn main(cli: Cli) -> Result<ExitCode> {
             onlykey_agent::challenge::give_up_console();
             run(&ctx, &args.identities, vec![shell])
         }
+        Cmd::Git(args) => {
+            // -i names the keys as positional identities do for run, so
+            // they replace the config file's list rather than add to it.
+            let identities = ExtraIdentityArgs {
+                base: IdentityArgs {
+                    identity: args.identity,
+                    pubkey_file: args.pubkey_file,
+                    fallback: Some(GIT_FALLBACK_IDENTITY.to_owned()),
+                },
+                additional: Vec::new(),
+            };
+            let command = std::iter::once("git".to_owned()).chain(args.args).collect();
+            run(&ctx, &identities, command)
+        }
         Cmd::Ssh(args) => connect(&ctx, args, Remote::Ssh),
         Cmd::Mosh(args) => connect(&ctx, args, Remote::Mosh),
         Cmd::SshCopyId(args) => ssh_copy_id(&ctx, args),
@@ -601,6 +652,7 @@ impl Cmd {
             Cmd::Serve(ServeArgs { key, agent, .. })
             | Cmd::Run(RunArgs { key, agent, .. })
             | Cmd::Shell(ShellArgs { key, agent, .. })
+            | Cmd::Git(GitArgs { key, agent, .. })
             | Cmd::Ssh(SshArgs { key, agent, .. })
             | Cmd::Mosh(SshArgs { key, agent, .. })
             | Cmd::SshCopyId(SshCopyIdArgs { key, agent, .. })
@@ -1396,6 +1448,7 @@ fn connect(ctx: &Context_, args: SshArgs, remote: Remote) -> Result<ExitCode> {
         base: IdentityArgs {
             identity: vec![args.identity.clone()],
             pubkey_file: args.pubkey_file.clone(),
+            fallback: None,
         },
         additional: args.additional.clone(),
     };
@@ -1486,6 +1539,7 @@ fn ssh_copy_id(ctx: &Context_, args: SshCopyIdArgs) -> Result<ExitCode> {
         base: IdentityArgs {
             identity: vec![args.identity.clone()],
             pubkey_file: args.pubkey_file.clone(),
+            fallback: None,
         },
         additional: Vec::new(),
     };
@@ -1863,6 +1917,39 @@ mod tests {
         }
     }
 
+    /// okagent's options come before git's arguments; from the first git
+    /// argument on, everything is git's, its own `-i` and `-C` included.
+    #[test]
+    fn git_passes_its_arguments_through() {
+        let cli = Cli::try_parse_from([
+            "okagent",
+            "git",
+            "-i",
+            "git@github.com",
+            "--slot",
+            "ECC3",
+            "-C",
+            "repo",
+            "log",
+            "-i",
+            "--oneline",
+        ])
+        .unwrap();
+        let Cmd::Git(args) = cli.command else {
+            panic!("unexpected command");
+        };
+        assert_eq!(args.identity, ["git@github.com"]);
+        assert!(args.key.slot.is_some());
+        assert_eq!(args.args, ["-C", "repo", "log", "-i", "--oneline"]);
+
+        let cli = Cli::try_parse_from(["okagent", "git", "push"]).unwrap();
+        let Cmd::Git(args) = cli.command else {
+            panic!("unexpected command");
+        };
+        assert!(args.identity.is_empty());
+        assert_eq!(args.args, ["push"]);
+    }
+
     #[test]
     fn load_resident_takes_a_socket() {
         let cli =
@@ -2107,6 +2194,7 @@ mod tests {
         let base = IdentityArgs {
             identity: vec!["pos@example.com".to_owned()],
             pubkey_file: None,
+            fallback: None,
         };
         let entries = ctx.entries(&base, &extra, &[]).unwrap();
         let labels: Vec<String> = entries.iter().map(KeySpec::label).collect();
@@ -2151,5 +2239,52 @@ mod tests {
         let ctx = context(Config::default());
         let entries = ctx.entries(&IdentityArgs::default(), &[], &[]).unwrap();
         assert!(entries.is_empty());
+    }
+
+    #[test]
+    fn fallback_is_served_only_when_nothing_else_names_a_key() {
+        let labels = |ctx: &Context_, base: &IdentityArgs, keys: &[PublicKey]| {
+            let entries = ctx.entries(base, &[], keys).unwrap();
+            entries.iter().map(KeySpec::label).collect::<Vec<_>>()
+        };
+        let base = IdentityArgs {
+            fallback: Some("git@github.com".to_owned()),
+            ..IdentityArgs::default()
+        };
+
+        let ctx = context(Config::default());
+        assert_eq!(labels(&ctx, &base, &[]), ["<ssh://git@github.com|ed25519>"]);
+
+        // A key file's comments, the config list and command-line
+        // identities each come before it.
+        let keys = [key("<ssh://ferris@example.com|ed25519>")];
+        assert_eq!(
+            labels(&ctx, &base, &keys),
+            ["<ssh://ferris@example.com|ed25519>"]
+        );
+        let config = Config::parse("[[identity]]\nname = \"config@example.com\"\n").unwrap();
+        assert_eq!(
+            labels(&context(config), &base, &[]),
+            ["<ssh://config@example.com|ed25519>"]
+        );
+        let named = IdentityArgs {
+            identity: vec!["pos@example.com".to_owned()],
+            fallback: Some("git@github.com".to_owned()),
+            ..IdentityArgs::default()
+        };
+        assert_eq!(
+            labels(&ctx, &named, &[]),
+            ["<ssh://pos@example.com|ed25519>"]
+        );
+
+        // --slot applies to the fallback, as to a command-line identity.
+        let ctx = Context_ {
+            slot: Some("ECC3".parse().unwrap()),
+            ..context(Config::default())
+        };
+        assert_eq!(
+            labels(&ctx, &base, &[]),
+            ["<ssh://git@github.com|ed25519|ECC3>"]
+        );
     }
 }
