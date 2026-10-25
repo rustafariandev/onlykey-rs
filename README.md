@@ -251,6 +251,7 @@ okagent run ferris@example.com -- ssh example.com
 okagent ssh ferris@example.com
 okagent ssh ferris@example.com --host admin@server.example.com   # key ferris, login admin@server
 okagent ssh -i git@github.com ferris@example.com -A     # forward the git key too
+okagent git push                                         # config's keys, else git@github.com
 okagent ssh ferris@legacy.example.com --slot ECC3       # key stored by the OnlyKey app
 okagent ssh ferris@old.example.com --slot RSA1          # RSA key stored by the OnlyKey app
 eval "$(okagent serve --daemon ferris@example.com)"     # background agent
@@ -461,9 +462,9 @@ with your user name in place of `USER`. A shortcut in `shell:startup` running
   yourself.
 - **Git from PowerShell or cmd.** Git for Windows runs its bundled `ssh` even
   from PowerShell, and that `ssh` cannot reach the pipe. `okagent run`,
-  `okagent shell` and `okagent git` set `GIT_SSH` to Windows' OpenSSH, unless `GIT_SSH` or
-  `GIT_SSH_COMMAND` is already set. With `okagent serve`, point Git at it
-  yourself:
+  `okagent shell` and `okagent git` set `GIT_SSH` to Windows' OpenSSH,
+  unless `GIT_SSH` or `GIT_SSH_COMMAND` is already set. With
+  `okagent serve`, point Git at it yourself:
   `git config --global core.sshCommand C:/Windows/System32/OpenSSH/ssh.exe`.
 - **Windows' ssh-agent service.** It is separate from okagent. If it is
   running, its keys are not okagent's; it can stay stopped

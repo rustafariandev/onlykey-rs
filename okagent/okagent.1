@@ -1137,6 +1137,21 @@ okagent \-\-curve nistp256 run git@github.com \-\- git push
 .EE
 .RE
 .PP
+Run git with a temporary agent.
+With nothing configured, the first three serve the
+.B git@github.com
+key: derived, the one stored in slot 3, and a P-256 one.
+The last names another identity's key:
+.PP
+.RS
+.EX
+okagent git push
+okagent git \-\-slot ECC3 pull
+okagent git \-\-curve nistp256 fetch \-\-all
+okagent git \-i ferris@git.example.com clone ferris@git.example.com:project.git
+.EE
+.RE
+.PP
 Use an ed25519 key that the OnlyKey app stored in slot 3:
 .PP
 .RS
