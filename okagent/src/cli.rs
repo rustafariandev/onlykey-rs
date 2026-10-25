@@ -252,7 +252,7 @@ pub struct SshArgs {
     /// host. Use it to connect to a different server than the identity names.
     /// Without a user the identity's user is kept; without a port the default
     /// port is used (the identity's :port is not carried over).
-    #[arg(long, value_name = "HOST")]
+    #[arg(short = 'H', long, value_name = "HOST")]
     pub host: Option<String>,
 
     /// Exported public keys to serve while the device is absent or locked.
