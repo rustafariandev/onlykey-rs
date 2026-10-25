@@ -58,7 +58,7 @@ okagent \- SSH agent backed by an OnlyKey hardware token
 .IR file ]
 .RB [ \-i
 .IR identity .\|.\|.]
-.RB [ \-\-host
+.RB [ \-H
 .IR host ]
 .I identity
 .RI [ ssh-arg .\|.\|.]
@@ -70,7 +70,7 @@ okagent \- SSH agent backed by an OnlyKey hardware token
 .IR file ]
 .RB [ \-i
 .IR identity .\|.\|.]
-.RB [ \-\-host
+.RB [ \-H
 .IR host ]
 .I identity
 .RI [ mosh-arg .\|.\|.]
@@ -80,7 +80,7 @@ okagent \- SSH agent backed by an OnlyKey hardware token
 .B ssh-copy-id
 .RB [ \-\-pubkey\-file
 .IR file ]
-.RB [ \-\-host
+.RB [ \-H
 .IR host ]
 .I identity
 .RI [ ssh-copy-id-arg .\|.\|.]
@@ -712,7 +712,7 @@ The
 .BR ssh ", " mosh " and " ssh-copy-id
 commands also accept:
 .TP
-.BI \-\-host " host"
+.BI \-H " host, " \-\-host " host"
 Connect to
 .I host
 instead of the host part of the identity, which then only names the key.

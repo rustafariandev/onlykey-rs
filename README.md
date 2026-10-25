@@ -106,7 +106,7 @@ with its `session-bind@openssh.com` extension. `--key-lifetime SECONDS` gives
 keys added later a default lifetime, as `ssh-agent -t` does.
 
 By default the identity's host is also the ssh destination. Pass
-`--host [user@]server[:port]` to `ssh`, `mosh` or `ssh-copy-id` to connect
+`--host [user@]server[:port]` (or `-H`) to `ssh`, `mosh` or `ssh-copy-id` to connect
 somewhere else while the identity still names the key. So
 `okagent ssh ferris@example.com --host admin@server.example.com` signs as
 `ferris@example.com` but logs in as `admin` on `server.example.com`. A

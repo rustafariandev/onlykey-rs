@@ -285,7 +285,7 @@ pub struct SshCopyIdArgs {
     /// host. Use it to install the key on a different server than the identity
     /// names. Without a user the identity's user is kept; without a port the
     /// default port is used (the identity's :port is not carried over).
-    #[arg(long, value_name = "HOST")]
+    #[arg(short = 'H', long, value_name = "HOST")]
     pub host: Option<String>,
 
     /// Exported public keys to serve while the device is absent or locked.
