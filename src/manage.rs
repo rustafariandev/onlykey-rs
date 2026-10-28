@@ -1,0 +1,1217 @@
+//! Managing the token over its command interface, the non-FIDO USB API:
+//! slot labels, the fields of the twelve button slots, device settings, and
+//! the private keys in the ECC, RSA and HMAC slots.
+//!
+//! These are the requests the Python `onlykey-cli` sends, and
+//! `tests/goldens.json` holds the reports it writes for them. The formats
+//! and limits were checked against the firmware source (`okcore.cpp`,
+//! v3.0.2 and 3.1.0). The Python client gets a few of them wrong; where it
+//! does, the firmware wins: it cannot send slot 0 for most requests, its
+//! `setkey` fails for a key type with no usage flag, and its `genkey` never
+//! reaches the device.
+//!
+//! The firmware answers every write with a line of text. A "Successfully
+//! ..." line is returned to the caller; anything else becomes a
+//! [`DeviceError`]. Writing or wiping a key needs the token in config mode
+//! ([`DeviceError::ConfigModeRequired`] otherwise), and so do some settings.
+//!
+//! ```no_run
+//! use onlykey_agent::OnlyKey;
+//! use onlykey_agent::manage::{EccKeyType, KeyUsage, Setting, SlotField};
+//!
+//! # fn main() -> Result<(), Box<dyn std::error::Error>> {
+//! let mut device = OnlyKey::open()?;
+//! for label in device.key_labels()? {
+//!     println!("{}: {}", label.slot, label.label.as_deref().unwrap_or("<empty>"));
+//! }
+//! device.set_slot_field("2a".parse()?, &SlotField::Label("GitHub"))?;
+//! device.apply_setting(Setting::IdleTimeout(15))?;
+//! // A fresh P-256 key in ECC3 that okagent can sign with (needs config mode).
+//! device.generate_ecc_key("ECC3".parse()?, EccKeyType::NistP256, KeyUsage::SIGN)?;
+//! # Ok(()) }
+//! ```
+
+use crate::device::{DeviceError, OnlyKey};
+use crate::identity::{Curve, EccSlot, IdentityError, RsaSlot, Slot};
+use crate::protocol::{self, CHUNK_SIZE, Opcode, REPORT_SIZE, Report};
+use crate::transport::HidTransport;
+use std::fmt;
+use std::ops::BitOr;
+use std::str::FromStr;
+use thiserror::Error;
+use zeroize::Zeroizing;
+
+/// Longest label the firmware stores.
+pub const MAX_LABEL_LEN: usize = 16;
+/// Longest URL, username, password or TOTP secret that is safe to send.
+/// The slots hold 56 bytes, but firmware before 3.1 finds the end of a
+/// value by scanning for four zero bytes and reads past the 64-byte report
+/// unless the value leaves four of them inside it: 64 - 7 - 4 = 53.
+pub const MAX_FIELD_LEN: usize = REPORT_SIZE - 7 - 4;
+/// Longest HMAC-SHA1 key an HMAC slot holds. HMAC pads a shorter key with
+/// zeros, so the usual 20-byte key gives the same answers padded to 32.
+pub const MAX_HMAC_KEY_LEN: usize = 32;
+/// `OKGETLABELS` slot byte that asks for key labels instead of slot labels.
+const KEY_LABELS: u8 = b'k';
+/// Key type byte of an HMAC slot.
+const HMAC_KEY_TYPE: u8 = 9;
+/// A key whose first eight bytes are all `0xFF` asks the firmware to
+/// generate a key instead of storing the one sent.
+const GENERATE_MARKER: [u8; 8] = [0xFF; 8];
+
+#[derive(Debug, Error, PartialEq, Eq)]
+pub enum ManageError {
+    #[error("{0:?} is not a button slot; use 1a to 6a or 1b to 6b")]
+    BadButtonSlot(String),
+    #[error("{0:?} is not an HMAC slot; use HMAC1 or HMAC2")]
+    BadHmacSlot(String),
+    #[error("{what} is {len} bytes; the OnlyKey takes at most {max}")]
+    TooLong {
+        what: &'static str,
+        len: usize,
+        max: usize,
+    },
+    #[error("{what} must be from {min} to {max}, not {value}")]
+    OutOfRange {
+        what: &'static str,
+        value: u8,
+        min: u8,
+        max: u8,
+    },
+    #[error("{0} cannot hold a zero byte here; the firmware would cut the value short")]
+    ZeroByte(&'static str),
+    #[error("a key starting with eight 0xFF bytes would make the OnlyKey generate a new key")]
+    GenerateMarker,
+    #[error("an empty key cannot be stored")]
+    EmptyKey,
+    #[error("RSA key material (p || q) is {0} bytes; expected 256 (RSA-2048) or 512 (RSA-4096)")]
+    RsaKeyLength(usize),
+    #[error("{0:?} is not valid base32")]
+    Base32(String),
+}
+
+/// One of the twelve button slots of the original OnlyKey: `1a` to `6a`
+/// are a short press of buttons 1 to 6, `1b` to `6b` a long press. On the
+/// wire they are 1 to 12.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
+pub struct ButtonSlot(u8);
+
+impl ButtonSlot {
+    pub const MIN: u8 = 1;
+    pub const MAX: u8 = 12;
+
+    /// Slot by its wire number, 1 to 12.
+    pub fn new(number: u8) -> Result<Self, ManageError> {
+        if (Self::MIN..=Self::MAX).contains(&number) {
+            Ok(ButtonSlot(number))
+        } else {
+            Err(ManageError::BadButtonSlot(number.to_string()))
+        }
+    }
+
+    /// Wire number, 1 to 12.
+    pub fn number(self) -> u8 {
+        self.0
+    }
+
+    /// The button, 1 to 6.
+    pub fn button(self) -> u8 {
+        (self.0 - 1) % 6 + 1
+    }
+
+    /// Whether this is the long-press (`b`) slot of its button.
+    pub fn is_long_press(self) -> bool {
+        self.0 > 6
+    }
+}
+
+impl fmt::Display for ButtonSlot {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let press = if self.is_long_press() { 'b' } else { 'a' };
+        write!(f, "{}{press}", self.button())
+    }
+}
+
+impl FromStr for ButtonSlot {
+    type Err = ManageError;
+
+    /// Accepts `2a`, `6B` or a bare wire number such as `8`.
+    fn from_str(s: &str) -> Result<Self, Self::Err> {
+        let bad = || ManageError::BadButtonSlot(s.to_owned());
+        let trimmed = s.trim();
+        if let Ok(number) = trimmed.parse::<u8>() {
+            return Self::new(number).map_err(|_| bad());
+        }
+        let (button, press) = trimmed.split_at_checked(1).ok_or_else(bad)?;
+        let button: u8 = button.parse().map_err(|_| bad())?;
+        if !(1..=6).contains(&button) {
+            return Err(bad());
+        }
+        match press {
+            "a" | "A" => Ok(ButtonSlot(button)),
+            "b" | "B" => Ok(ButtonSlot(button + 6)),
+            _ => Err(bad()),
+        }
+    }
+}
+
+/// One of the two HMAC-SHA1 challenge-response slots, `HMAC1` (wire slot
+/// 130) and `HMAC2` (129).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
+pub struct HmacSlot(u8);
+
+impl HmacSlot {
+    /// Slot by its number, 1 or 2.
+    pub fn new(number: u8) -> Result<Self, ManageError> {
+        match number {
+            1 | 2 => Ok(HmacSlot(number)),
+            _ => Err(ManageError::BadHmacSlot(number.to_string())),
+        }
+    }
+
+    pub fn number(self) -> u8 {
+        self.0
+    }
+
+    /// Slot byte on the wire.
+    pub fn device_slot(self) -> u8 {
+        131 - self.0
+    }
+}
+
+impl fmt::Display for HmacSlot {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "HMAC{}", self.0)
+    }
+}
+
+impl FromStr for HmacSlot {
+    type Err = ManageError;
+
+    /// Accepts `HMAC1` or `hmac2`.
+    fn from_str(s: &str) -> Result<Self, Self::Err> {
+        let trimmed = s.trim();
+        trimmed
+            .get(..4)
+            .filter(|p| p.eq_ignore_ascii_case("hmac"))
+            .and_then(|_| trimmed[4..].parse::<u8>().ok())
+            .and_then(|n| Self::new(n).ok())
+            .ok_or_else(|| ManageError::BadHmacSlot(s.to_owned()))
+    }
+}
+
+/// Any slot that holds a private key.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
+pub enum KeySlot {
+    Ecc(EccSlot),
+    Rsa(RsaSlot),
+    Hmac(HmacSlot),
+}
+
+impl KeySlot {
+    /// Slot byte on the wire.
+    pub fn device_slot(self) -> u8 {
+        match self {
+            KeySlot::Ecc(slot) => slot.device_slot(),
+            KeySlot::Rsa(slot) => slot.device_slot(),
+            KeySlot::Hmac(slot) => slot.device_slot(),
+        }
+    }
+}
+
+impl From<Slot> for KeySlot {
+    fn from(slot: Slot) -> Self {
+        match slot {
+            Slot::Ecc(slot) => KeySlot::Ecc(slot),
+            Slot::Rsa(slot) => KeySlot::Rsa(slot),
+        }
+    }
+}
+
+impl From<EccSlot> for KeySlot {
+    fn from(slot: EccSlot) -> Self {
+        KeySlot::Ecc(slot)
+    }
+}
+
+impl From<RsaSlot> for KeySlot {
+    fn from(slot: RsaSlot) -> Self {
+        KeySlot::Rsa(slot)
+    }
+}
+
+impl From<HmacSlot> for KeySlot {
+    fn from(slot: HmacSlot) -> Self {
+        KeySlot::Hmac(slot)
+    }
+}
+
+impl fmt::Display for KeySlot {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            KeySlot::Ecc(slot) => slot.fmt(f),
+            KeySlot::Rsa(slot) => slot.fmt(f),
+            KeySlot::Hmac(slot) => slot.fmt(f),
+        }
+    }
+}
+
+impl FromStr for KeySlot {
+    type Err = IdentityError;
+
+    /// Accepts `ECC3`, a bare `3` (an ECC slot), `RSA1` or `HMAC1`.
+    fn from_str(s: &str) -> Result<Self, Self::Err> {
+        if let Ok(slot) = s.parse::<HmacSlot>() {
+            return Ok(KeySlot::Hmac(slot));
+        }
+        s.parse::<Slot>().map(KeySlot::from)
+    }
+}
+
+/// The label of a button slot; `None` when it has none.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SlotLabel {
+    pub slot: ButtonSlot,
+    pub label: Option<String>,
+}
+
+/// The label of an RSA or ECC key slot; `None` when it has none.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct KeyLabel {
+    pub slot: Slot,
+    pub label: Option<String>,
+}
+
+/// What to type after a field: nothing, Tab or Return.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[repr(u8)]
+pub enum KeyAfter {
+    Nothing = 0,
+    Tab = 1,
+    Return = 2,
+}
+
+/// Second factor typed by a button slot.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[repr(u8)]
+pub enum TwoFactor {
+    /// TOTP, as Google Authenticator; set the secret with
+    /// [`SlotField::TotpSecret`].
+    Totp = b'g',
+    YubicoOtp = b'y',
+    U2f = b'u',
+}
+
+/// One field of a button slot. The firmware types URL, username, password
+/// and second factor in that order when the button is pressed.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SlotField<'a> {
+    /// Up to [`MAX_LABEL_LEN`] bytes; empty clears it.
+    Label(&'a str),
+    /// Up to [`MAX_FIELD_LEN`] bytes, as are username and password.
+    Url(&'a str),
+    Username(&'a str),
+    Password(&'a str),
+    /// Seconds (0 to 9) of delay 1, 2 or 3 as numbered in the OnlyKey app.
+    Delay1(u8),
+    Delay2(u8),
+    Delay3(u8),
+    TabBeforeUsername(bool),
+    AfterUsername(KeyAfter),
+    AfterPassword(KeyAfter),
+    TabBeforeOtp(bool),
+    AfterOtp(KeyAfter),
+    TwoFactor(TwoFactor),
+    /// The raw TOTP secret, up to [`MAX_FIELD_LEN`] bytes; see
+    /// [`totp_secret_from_base32`]. Also sets the second factor to TOTP.
+    TotpSecret(&'a [u8]),
+    /// Typing speed for this slot, 1 (slowest) to 10.
+    TypeSpeed(u8),
+}
+
+impl SlotField<'_> {
+    /// The `MessageField` code of the Python client.
+    fn code(&self) -> u8 {
+        match self {
+            SlotField::Label(_) => 1,
+            SlotField::Username(_) => 2,
+            SlotField::AfterUsername(_) => 16,
+            SlotField::Delay2(_) => 4,
+            SlotField::Password(_) => 5,
+            SlotField::AfterPassword(_) => 3,
+            SlotField::Delay3(_) => 7,
+            SlotField::TwoFactor(_) => 8,
+            SlotField::TotpSecret(_) => 9,
+            SlotField::TypeSpeed(_) => 13,
+            SlotField::Url(_) => 15,
+            SlotField::Delay1(_) => 17,
+            SlotField::TabBeforeUsername(_) => 18,
+            SlotField::TabBeforeOtp(_) => 19,
+            SlotField::AfterOtp(_) => 6,
+        }
+    }
+
+    fn value(&self) -> Result<Zeroizing<Vec<u8>>, ManageError> {
+        let value = match *self {
+            SlotField::Label(s) => text_value("label", s, MAX_LABEL_LEN)?,
+            SlotField::Url(s) => text_value("URL", s, MAX_FIELD_LEN)?,
+            SlotField::Username(s) => text_value("username", s, MAX_FIELD_LEN)?,
+            SlotField::Password(s) => text_value("password", s, MAX_FIELD_LEN)?,
+            SlotField::TotpSecret(secret) => {
+                check_len("TOTP secret", secret.len(), MAX_FIELD_LEN)?;
+                // The firmware ends the value at the first four zero bytes,
+                // and the report's padding supplies them after a trailing zero.
+                if secret.last() == Some(&0) || secret.windows(4).any(|w| w == [0; 4]) {
+                    return Err(ManageError::ZeroByte("TOTP secret"));
+                }
+                secret.to_vec()
+            }
+            SlotField::Delay1(s) | SlotField::Delay2(s) | SlotField::Delay3(s) => {
+                vec![in_range("delay", s, 0, 9)?]
+            }
+            SlotField::TabBeforeUsername(on) | SlotField::TabBeforeOtp(on) => vec![u8::from(on)],
+            SlotField::AfterUsername(k) | SlotField::AfterPassword(k) | SlotField::AfterOtp(k) => {
+                vec![k as u8]
+            }
+            SlotField::TwoFactor(kind) => vec![kind as u8],
+            SlotField::TypeSpeed(speed) => vec![in_range("typing speed", speed, 1, 10)?],
+        };
+        Ok(Zeroizing::new(value))
+    }
+}
+
+fn check_len(what: &'static str, len: usize, max: usize) -> Result<(), ManageError> {
+    if len > max {
+        Err(ManageError::TooLong { what, len, max })
+    } else {
+        Ok(())
+    }
+}
+
+fn text_value(what: &'static str, s: &str, max: usize) -> Result<Vec<u8>, ManageError> {
+    check_len(what, s.len(), max)?;
+    if s.contains('\0') {
+        return Err(ManageError::ZeroByte(what));
+    }
+    Ok(s.as_bytes().to_vec())
+}
+
+fn in_range(what: &'static str, value: u8, min: u8, max: u8) -> Result<u8, ManageError> {
+    if (min..=max).contains(&value) {
+        Ok(value)
+    } else {
+        Err(ManageError::OutOfRange {
+            what,
+            value,
+            min,
+            max,
+        })
+    }
+}
+
+/// How a stored or derived key confirms a request.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[repr(u8)]
+pub enum UserInput {
+    /// The three-digit challenge must be entered (the default).
+    ChallengeCode = 0,
+    /// Any button press confirms.
+    ButtonPress = 1,
+}
+
+/// What a factory wipe erases; see [`Setting::WipeMode`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[repr(u8)]
+pub enum WipeMode {
+    /// Slots and keys only (the default).
+    SensitiveDataOnly = 1,
+    /// The whole device, firmware included; it must be reloaded afterwards.
+    FullWipe = 2,
+}
+
+/// What the second profile is; see [`Setting::SecondProfile`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[repr(u8)]
+pub enum SecondProfile {
+    Standard = 1,
+    PlausibleDeniability = 2,
+}
+
+/// A device-wide setting. Several can only be changed in config mode, and
+/// [`Setting::WipeMode`], [`Setting::SecondProfile`] and locking the backup
+/// key only during first-use setup or not at all afterwards.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Setting {
+    /// Minutes of inactivity before the token locks; 0 disables it.
+    IdleTimeout(u8),
+    WipeMode(WipeMode),
+    /// Default typing speed, 1 (slowest) to 10.
+    TypeSpeed(u8),
+    /// Keyboard layout, 1 (US English) to 28, as numbered in the OnlyKey
+    /// documentation.
+    KeyboardLayout(u8),
+    /// Lock the backup key so it cannot be replaced. This cannot be undone
+    /// short of a factory reset.
+    LockBackupKey,
+    DerivedKeyInput(UserInput),
+    StoredKeyInput(UserInput),
+    SecondProfile(SecondProfile),
+    /// LED brightness, 1 to 10.
+    LedBrightness(u8),
+    /// The button slot that locks the token, or `None` for none.
+    LockButton(Option<ButtonSlot>),
+    /// Whether HMAC challenge-response needs a button press.
+    HmacNeedsPress(bool),
+    /// Let slots type modifier keys; while it is on, slot fields can only
+    /// be changed in config mode.
+    SysadminMode(bool),
+    /// Touch sensitivity, 2 (most sensitive) to 100. The OnlyKey
+    /// documentation advises against values below 5.
+    TouchSense(u8),
+}
+
+impl Setting {
+    /// Slot byte, field code and value byte.
+    fn encode(self) -> Result<(u8, u8, u8), ManageError> {
+        Ok(match self {
+            Setting::IdleTimeout(minutes) => (1, 11, minutes),
+            Setting::WipeMode(mode) => (1, 12, mode as u8),
+            // The firmware keeps a speed per slot; slot 0 is the default.
+            Setting::TypeSpeed(speed) => (0, 13, in_range("typing speed", speed, 1, 10)?),
+            Setting::KeyboardLayout(layout) => (1, 14, in_range("keyboard layout", layout, 1, 28)?),
+            Setting::LockBackupKey => (1, 20, 1),
+            Setting::DerivedKeyInput(input) => (1, 21, input as u8),
+            Setting::StoredKeyInput(input) => (1, 22, input as u8),
+            Setting::SecondProfile(mode) => (1, 23, mode as u8),
+            Setting::LedBrightness(level) => (1, 24, in_range("LED brightness", level, 1, 10)?),
+            Setting::LockButton(slot) => (1, 25, slot.map_or(0, ButtonSlot::number)),
+            Setting::HmacNeedsPress(press) => (1, 26, u8::from(!press)),
+            Setting::SysadminMode(on) => (1, 27, u8::from(on)),
+            Setting::TouchSense(level) => (1, 28, in_range("touch sensitivity", level, 2, 100)?),
+        })
+    }
+}
+
+/// The kind of key an ECC slot holds.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[repr(u8)]
+pub enum EccKeyType {
+    /// Ed25519 for signing, X25519 for decryption; the same 32-byte seed.
+    Ed25519 = 1,
+    NistP256 = 2,
+    Secp256k1 = 3,
+}
+
+impl From<Curve> for EccKeyType {
+    fn from(curve: Curve) -> Self {
+        match curve {
+            Curve::Ed25519 => EccKeyType::Ed25519,
+            Curve::NistP256 => EccKeyType::NistP256,
+        }
+    }
+}
+
+/// What a stored key may be used for, combined with `|`. The firmware
+/// refuses to sign with a key that lacks [`KeyUsage::SIGN`], so a key for
+/// okagent needs it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct KeyUsage(u8);
+
+impl KeyUsage {
+    pub const NONE: KeyUsage = KeyUsage(0);
+    pub const DECRYPT: KeyUsage = KeyUsage(0x20);
+    pub const SIGN: KeyUsage = KeyUsage(0x40);
+    /// The key that encrypts backups; it decrypts them too. Only one key
+    /// can be the backup key.
+    pub const BACKUP: KeyUsage = KeyUsage(0x80 | 0x20);
+
+    pub fn bits(self) -> u8 {
+        self.0
+    }
+}
+
+impl BitOr for KeyUsage {
+    type Output = KeyUsage;
+
+    fn bitor(self, rhs: KeyUsage) -> KeyUsage {
+        KeyUsage(self.0 | rhs.0)
+    }
+}
+
+/// A request report whose payload starts at byte 7, after a slot and a
+/// field (or key type) byte. Wiped on drop, since it may carry a secret.
+fn field_report(
+    op: Opcode,
+    slot: u8,
+    field: u8,
+    value: &[u8],
+) -> Result<Zeroizing<Report>, DeviceError> {
+    Ok(Zeroizing::new(protocol::encode_report(
+        op,
+        Some(slot),
+        Some(field),
+        value,
+    )?))
+}
+
+/// The wire number of a key slot's label: RSA1 to RSA4 are 25 to 28 and
+/// ECC1 to ECC16 are 29 to 44.
+fn key_label_number(slot: Slot) -> u8 {
+    match slot {
+        Slot::Rsa(slot) => 24 + slot.number(),
+        Slot::Ecc(slot) => 28 + slot.number(),
+    }
+}
+
+fn key_label_slot(number: u8) -> Option<Slot> {
+    match number {
+        25..=28 => RsaSlot::new(number - 24).ok().map(Slot::Rsa),
+        29..=44 => EccSlot::new(number - 28).ok().map(Slot::Ecc),
+        _ => None,
+    }
+}
+
+/// The label in a label report: `number | '|' | 16 bytes`. Short labels
+/// end in zeros; a slot never written reads as `0xFF`. Only the first 18
+/// bytes are the firmware's; the rest is left over from earlier replies.
+fn parse_label(report: &Report) -> Option<(u8, Option<String>)> {
+    if report[1] != b'|' {
+        return None;
+    }
+    let field = &report[2..2 + MAX_LABEL_LEN];
+    let end = field
+        .iter()
+        .position(|&b| b == 0 || b == 0xFF)
+        .unwrap_or(field.len());
+    let label = String::from_utf8_lossy(&field[..end]).trim().to_owned();
+    Some((report[0], (!label.is_empty()).then_some(label)))
+}
+
+/// Decode a TOTP secret as shown by websites: RFC 4648 base32, case and
+/// spaces ignored, padding optional.
+pub fn totp_secret_from_base32(s: &str) -> Result<Zeroizing<Vec<u8>>, ManageError> {
+    let mut out = Zeroizing::new(Vec::with_capacity(s.len() * 5 / 8));
+    let (mut buffer, mut bits) = (0u32, 0u32);
+    for c in s.chars().filter(|c| !c.is_whitespace()) {
+        let value = match c.to_ascii_uppercase() {
+            c @ 'A'..='Z' => c as u32 - 'A' as u32,
+            c @ '2'..='7' => c as u32 - '2' as u32 + 26,
+            '=' => break,
+            _ => return Err(ManageError::Base32(s.to_owned())),
+        };
+        buffer = (buffer << 5) | value;
+        bits += 5;
+        if bits >= 8 {
+            bits -= 8;
+            out.push((buffer >> bits) as u8);
+            buffer &= (1 << bits) - 1;
+        }
+    }
+    Ok(out)
+}
+
+impl<T: HidTransport> OnlyKey<T> {
+    /// The labels of the twelve button slots, in wire order (1a to 6a, then
+    /// 1b to 6b). With the second profile active the firmware answers for
+    /// that profile's slots.
+    pub fn slot_labels(&mut self) -> Result<Vec<SlotLabel>, DeviceError> {
+        self.write_reports(&[protocol::encode_report(Opcode::GetLabels, None, None, &[])?])?;
+        let timeout = self.timeouts().pubkey;
+        let reports = self.await_reports(timeout, usize::from(ButtonSlot::MAX))?;
+        Ok(reports
+            .iter()
+            .filter_map(parse_label)
+            .filter_map(|(number, label)| {
+                // Slots 10 to 12 are sent as 16 to 18, sparing the bytes of
+                // newline and carriage return.
+                let number = if number >= 16 { number - 6 } else { number };
+                let slot = ButtonSlot::new(number).ok()?;
+                Some(SlotLabel { slot, label })
+            })
+            .collect())
+    }
+
+    /// The labels of RSA1 to RSA4 and ECC1 to ECC16.
+    pub fn key_labels(&mut self) -> Result<Vec<KeyLabel>, DeviceError> {
+        self.write_reports(&[protocol::encode_report(
+            Opcode::GetLabels,
+            Some(KEY_LABELS),
+            None,
+            &[],
+        )?])?;
+        let timeout = self.timeouts().pubkey;
+        let count = usize::from(RsaSlot::MAX + EccSlot::MAX);
+        let reports = self.await_reports(timeout, count)?;
+        Ok(reports
+            .iter()
+            .filter_map(parse_label)
+            .filter_map(|(number, label)| {
+                Some(KeyLabel {
+                    slot: key_label_slot(number)?,
+                    label,
+                })
+            })
+            .collect())
+    }
+
+    /// Set one field of a button slot. Returns the firmware's confirmation.
+    pub fn set_slot_field(
+        &mut self,
+        slot: ButtonSlot,
+        field: &SlotField,
+    ) -> Result<String, DeviceError> {
+        let report = field_report(
+            Opcode::SetSlot,
+            slot.number(),
+            field.code(),
+            &field.value()?,
+        )?;
+        tracing::debug!(%slot, field = field.code(), "setting slot field");
+        self.write_reports(&[*report])?;
+        let timeout = self.timeouts().pubkey;
+        self.await_confirmation(timeout)
+    }
+
+    /// Erase every field of a button slot.
+    pub fn wipe_slot(&mut self, slot: ButtonSlot) -> Result<(), DeviceError> {
+        self.write_reports(&[protocol::encode_report(
+            Opcode::WipeSlot,
+            Some(slot.number()),
+            None,
+            &[],
+        )?])?;
+        let timeout = self.timeouts().pubkey;
+        self.await_confirmations(timeout).map(drop)
+    }
+
+    /// Set the label of an RSA or ECC key slot; an empty label clears it.
+    pub fn set_key_label(&mut self, slot: Slot, label: &str) -> Result<String, DeviceError> {
+        let value = text_value("label", label, MAX_LABEL_LEN)?;
+        let report = field_report(Opcode::SetSlot, key_label_number(slot), 1, &value)?;
+        self.write_reports(&[*report])?;
+        let timeout = self.timeouts().pubkey;
+        self.await_confirmation(timeout)
+    }
+
+    /// Change a device-wide setting. Returns the firmware's confirmation;
+    /// [`Setting::SecondProfile`], which the firmware accepts silently,
+    /// returns an empty string.
+    pub fn apply_setting(&mut self, setting: Setting) -> Result<String, DeviceError> {
+        let (slot, field, value) = setting.encode()?;
+        tracing::debug!(?setting, "applying setting");
+        self.write_reports(&[*field_report(Opcode::SetSlot, slot, field, &[value])?])?;
+        let timeout = self.timeouts().pubkey;
+        match self.await_confirmation(timeout) {
+            Err(DeviceError::NoResponse(_)) if matches!(setting, Setting::SecondProfile(_)) => {
+                Ok(String::new())
+            }
+            other => other,
+        }
+    }
+
+    /// Store a 32-byte ECC private key (an Ed25519 seed or a P-256 or
+    /// secp256k1 scalar) in `slot`, replacing what it holds. Needs config
+    /// mode.
+    pub fn set_ecc_key(
+        &mut self,
+        slot: EccSlot,
+        kind: EccKeyType,
+        usage: KeyUsage,
+        secret: &[u8; 32],
+    ) -> Result<String, DeviceError> {
+        if secret.starts_with(&GENERATE_MARKER) {
+            return Err(ManageError::GenerateMarker.into());
+        }
+        self.write_ecc_slot(slot, kind, usage, secret)
+    }
+
+    /// Have the token generate a fresh key in `slot`, replacing what it
+    /// holds. The private key never leaves the device. Needs config mode.
+    pub fn generate_ecc_key(
+        &mut self,
+        slot: EccSlot,
+        kind: EccKeyType,
+        usage: KeyUsage,
+    ) -> Result<String, DeviceError> {
+        self.write_ecc_slot(slot, kind, usage, &[0xFF; 32])
+    }
+
+    fn write_ecc_slot(
+        &mut self,
+        slot: EccSlot,
+        kind: EccKeyType,
+        usage: KeyUsage,
+        payload: &[u8; 32],
+    ) -> Result<String, DeviceError> {
+        let key_type = kind as u8 | usage.bits();
+        tracing::debug!(%slot, key_type, "writing ECC key");
+        let report = field_report(Opcode::SetPriv, slot.device_slot(), key_type, payload)?;
+        self.write_reports(&[*report])?;
+        let timeout = self.timeouts().sign;
+        self.await_confirmation(timeout)
+    }
+
+    /// Store an RSA private key, given as its primes `p || q` (256 bytes for
+    /// RSA-2048, 512 for RSA-4096), in `slot`. Needs config mode.
+    pub fn set_rsa_key(
+        &mut self,
+        slot: RsaSlot,
+        usage: KeyUsage,
+        p_and_q: &[u8],
+    ) -> Result<String, DeviceError> {
+        // The type's low bits are the key size in units of 1024 bits.
+        let size = match p_and_q.len() {
+            256 => 2,
+            512 => 4,
+            len => return Err(ManageError::RsaKeyLength(len).into()),
+        };
+        let key_type = size | usage.bits();
+        tracing::debug!(%slot, key_type, "writing RSA key");
+        // Every report repeats slot and type, then the next 57 bytes.
+        let reports = p_and_q
+            .chunks(CHUNK_SIZE)
+            .map(|chunk| field_report(Opcode::SetPriv, slot.device_slot(), key_type, chunk))
+            .collect::<Result<Vec<_>, _>>()?;
+        for report in &reports {
+            self.write_reports(&[**report])?;
+        }
+        let timeout = self.timeouts().sign;
+        self.await_confirmation(timeout)
+    }
+
+    /// Store an HMAC-SHA1 challenge-response key (usually 20 bytes) in
+    /// `slot`. Needs config mode.
+    pub fn set_hmac_key(&mut self, slot: HmacSlot, secret: &[u8]) -> Result<String, DeviceError> {
+        if secret.is_empty() {
+            return Err(ManageError::EmptyKey.into());
+        }
+        check_len("HMAC key", secret.len(), MAX_HMAC_KEY_LEN)?;
+        if secret.starts_with(&GENERATE_MARKER) {
+            return Err(ManageError::GenerateMarker.into());
+        }
+        let report = field_report(Opcode::SetPriv, slot.device_slot(), HMAC_KEY_TYPE, secret)?;
+        self.write_reports(&[*report])?;
+        let timeout = self.timeouts().sign;
+        self.await_confirmation(timeout)
+    }
+
+    /// Erase the key in `slot`. Needs config mode.
+    pub fn wipe_key(&mut self, slot: KeySlot) -> Result<String, DeviceError> {
+        tracing::debug!(%slot, "wiping key");
+        self.write_reports(&[*field_report(Opcode::WipePriv, slot.device_slot(), 0, &[])?])?;
+        let timeout = self.timeouts().sign;
+        self.await_confirmation(timeout)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::device::Timeouts;
+    use crate::protocol::DeviceStatus;
+    use crate::transport::fake::{ScriptedTransport, Step};
+    use std::time::Duration;
+
+    fn goldens() -> serde_json::Value {
+        serde_json::from_str(include_str!("../tests/goldens.json")).unwrap()
+    }
+
+    fn frames(name: &str) -> Vec<Report> {
+        goldens()["manage_frames"][name]
+            .as_array()
+            .unwrap_or_else(|| panic!("no golden {name}"))
+            .iter()
+            .map(|f| {
+                hex::decode(f.as_str().unwrap())
+                    .unwrap()
+                    .try_into()
+                    .unwrap()
+            })
+            .collect()
+    }
+
+    fn input(name: &str) -> Vec<u8> {
+        hex::decode(goldens()["manage_inputs"][name].as_str().unwrap()).unwrap()
+    }
+
+    fn text(s: &str) -> Report {
+        let mut r = [0u8; 64];
+        r[..s.len()].copy_from_slice(s.as_bytes());
+        r
+    }
+
+    fn fast() -> Timeouts {
+        Timeouts {
+            connect: Duration::from_millis(10),
+            connect_retry: Duration::from_millis(1),
+            poll: Duration::from_millis(1),
+            status: Duration::from_millis(50),
+            pubkey: Duration::from_millis(50),
+            sign: Duration::from_millis(50),
+            gap: Duration::from_millis(20),
+        }
+    }
+
+    fn device(steps: Vec<Step>) -> OnlyKey<ScriptedTransport> {
+        let status = DeviceStatus::Unlocked {
+            version: "v3.0.4-prodc".into(),
+        };
+        OnlyKey::from_parts(ScriptedTransport::new(steps), status, fast())
+    }
+
+    /// Each request must be written exactly as the Python client writes it,
+    /// and is answered with `reply`.
+    fn expect(golden: &str, reply: &str) -> Vec<Step> {
+        let mut steps: Vec<Step> = frames(golden).into_iter().map(Step::ExpectWrite).collect();
+        steps.push(Step::Reply(text(reply)));
+        steps
+    }
+
+    fn label_report(number: u8, label: &[u8]) -> Report {
+        // Stale bytes after the 18 the firmware writes must be ignored.
+        let mut r = [0x55u8; 64];
+        r[0] = number;
+        r[1] = b'|';
+        r[2..18].fill(0);
+        r[2..2 + label.len()].copy_from_slice(label);
+        r
+    }
+
+    #[test]
+    fn button_slots_parse_and_display() {
+        for (s, n) in [("1a", 1), ("6a", 6), ("1b", 7), ("6B", 12), ("8", 8)] {
+            let slot: ButtonSlot = s.parse().unwrap();
+            assert_eq!(slot.number(), n, "{s}");
+        }
+        assert_eq!(ButtonSlot::new(11).unwrap().to_string(), "5b");
+        assert_eq!(ButtonSlot::new(11).unwrap().button(), 5);
+        for bad in ["0", "13", "7a", "1c", "", "a"] {
+            assert!(bad.parse::<ButtonSlot>().is_err(), "{bad}");
+        }
+        assert_eq!("hmac1".parse::<HmacSlot>().unwrap().device_slot(), 130);
+        assert_eq!("HMAC2".parse::<HmacSlot>().unwrap().device_slot(), 129);
+        assert_eq!(
+            "HMAC1".parse::<KeySlot>().unwrap(),
+            KeySlot::Hmac(HmacSlot::new(1).unwrap())
+        );
+        assert_eq!("rsa2".parse::<KeySlot>().unwrap().device_slot(), 2);
+        assert_eq!("ECC16".parse::<KeySlot>().unwrap().device_slot(), 116);
+    }
+
+    #[test]
+    fn slot_fields_match_python() {
+        let slot = |s: &str| s.parse::<ButtonSlot>().unwrap();
+        let totp = totp_secret_from_base32("jbsw y3dp ehpk 3pxp").unwrap();
+        let cases: [(&str, ButtonSlot, SlotField); 7] = [
+            ("setslot_2a_label", slot("2a"), SlotField::Label("GitHub")),
+            (
+                "setslot_1b_url",
+                slot("1b"),
+                SlotField::Url("https://example.com/login"),
+            ),
+            (
+                "setslot_6b_username",
+                slot("6b"),
+                SlotField::Username("ferris"),
+            ),
+            (
+                "setslot_3a_password",
+                slot("3a"),
+                SlotField::Password("hunter2!"),
+            ),
+            (
+                "setslot_1a_2fa_google",
+                slot("1a"),
+                SlotField::TwoFactor(TwoFactor::Totp),
+            ),
+            ("setslot_1a_totp", slot("1a"), SlotField::TotpSecret(&totp)),
+            ("setslot_4a_typespeed", slot("4a"), SlotField::TypeSpeed(7)),
+        ];
+        let mut steps = Vec::new();
+        for (golden, _, _) in &cases {
+            steps.extend(expect(golden, "Successfully set it"));
+        }
+        steps.extend(frames("wipeslot_5b").into_iter().map(Step::ExpectWrite));
+        steps.push(Step::Reply(text("Successfully wiped Label")));
+        steps.push(Step::Reply(text("Successfully wiped URL")));
+        steps.push(Step::Timeout);
+        let mut ok = device(steps);
+        for (_, slot, field) in &cases {
+            assert_eq!(
+                ok.set_slot_field(*slot, field).unwrap(),
+                "Successfully set it"
+            );
+        }
+        ok.wipe_slot(slot("5b")).unwrap();
+        ok.into_transport().assert_done();
+    }
+
+    #[test]
+    fn key_labels_and_settings_match_python() {
+        let mut steps = expect("ecckeylabel_ecc3", "Successfully set Label");
+        steps.extend(expect("rsakeylabel_rsa1", "Successfully set Label"));
+        let settings = [
+            ("idletimeout_30", Setting::IdleTimeout(30)),
+            ("wipemode_2", Setting::WipeMode(WipeMode::FullWipe)),
+            ("ledbrightness_5", Setting::LedBrightness(5)),
+            ("touchsense_12", Setting::TouchSense(12)),
+            (
+                "storedkeymode_1",
+                Setting::StoredKeyInput(UserInput::ButtonPress),
+            ),
+            (
+                "derivedkeymode_1",
+                Setting::DerivedKeyInput(UserInput::ButtonPress),
+            ),
+            ("backupkeymode_1", Setting::LockBackupKey),
+            ("keylayout_3", Setting::KeyboardLayout(3)),
+            ("sysadminmode_1", Setting::SysadminMode(true)),
+            (
+                "lockbutton_3",
+                Setting::LockButton(Some(ButtonSlot::new(3).unwrap())),
+            ),
+            ("hmackeymode_1", Setting::HmacNeedsPress(false)),
+            ("keytypespeed_global_4", Setting::TypeSpeed(4)),
+        ];
+        for (golden, _) in &settings {
+            steps.extend(expect(golden, "Successfully set it"));
+        }
+        // The firmware does not answer a second-profile change.
+        steps.extend(
+            frames("2ndprofilemode_1")
+                .into_iter()
+                .map(Step::ExpectWrite),
+        );
+        let mut ok = device(steps);
+        ok.set_key_label(Slot::Ecc(EccSlot::new(3).unwrap()), "deploy key")
+            .unwrap();
+        ok.set_key_label(Slot::Rsa(RsaSlot::new(1).unwrap()), "backup")
+            .unwrap();
+        for (_, setting) in settings {
+            ok.apply_setting(setting).unwrap();
+        }
+        assert_eq!(
+            ok.apply_setting(Setting::SecondProfile(SecondProfile::Standard))
+                .unwrap(),
+            ""
+        );
+        ok.into_transport().assert_done();
+    }
+
+    #[test]
+    fn key_writes_match_python() {
+        let ecc: [u8; 32] = input("ecc_hex").try_into().unwrap();
+        let mut steps = Vec::new();
+        for golden in [
+            "setkey_ecc3_ed25519_sign",
+            "setkey_ecc16_p256_decrypt",
+            "setkey_ecc1_secp256k1_backup",
+            "genkey_ecc2_p256_sign",
+            "setkey_rsa1_2048_sign",
+            "setkey_rsa4_4096_decrypt",
+            "wipekey_ecc3",
+            "wipekey_rsa2",
+            "wipekey_hmac2",
+        ] {
+            steps.extend(expect(golden, "Successfully set it"));
+        }
+        let mut ok = device(steps);
+        let ecc_slot = |n| EccSlot::new(n).unwrap();
+        ok.set_ecc_key(ecc_slot(3), EccKeyType::Ed25519, KeyUsage::SIGN, &ecc)
+            .unwrap();
+        ok.set_ecc_key(ecc_slot(16), EccKeyType::NistP256, KeyUsage::DECRYPT, &ecc)
+            .unwrap();
+        ok.set_ecc_key(ecc_slot(1), EccKeyType::Secp256k1, KeyUsage::BACKUP, &ecc)
+            .unwrap();
+        ok.generate_ecc_key(ecc_slot(2), EccKeyType::NistP256, KeyUsage::SIGN)
+            .unwrap();
+        ok.set_rsa_key(
+            RsaSlot::new(1).unwrap(),
+            KeyUsage::SIGN,
+            &input("rsa2048_hex"),
+        )
+        .unwrap();
+        ok.set_rsa_key(
+            RsaSlot::new(4).unwrap(),
+            KeyUsage::DECRYPT,
+            &input("rsa4096_hex"),
+        )
+        .unwrap();
+        ok.wipe_key("ECC3".parse().unwrap()).unwrap();
+        ok.wipe_key("RSA2".parse().unwrap()).unwrap();
+        ok.wipe_key("HMAC2".parse().unwrap()).unwrap();
+        ok.into_transport().assert_done();
+    }
+
+    #[test]
+    fn hmac_key_has_type_nine_and_no_usage() {
+        let secret: Vec<u8> = (0x40..0x54).collect();
+        let mut want = [0u8; 64];
+        want[..7].copy_from_slice(&[0xFF, 0xFF, 0xFF, 0xFF, 0xEF, 130, 9]);
+        want[7..27].copy_from_slice(&secret);
+        let mut ok = device(vec![
+            Step::ExpectWrite(want),
+            Step::Reply(text("Successfully set ECC Key")),
+        ]);
+        ok.set_hmac_key(HmacSlot::new(1).unwrap(), &secret).unwrap();
+        ok.into_transport().assert_done();
+    }
+
+    #[test]
+    fn labels_are_read_and_decoded() {
+        let mut steps = frames("getlabels")
+            .into_iter()
+            .map(Step::ExpectWrite)
+            .collect::<Vec<_>>();
+        steps.push(Step::Reply(label_report(1, b"GitHub")));
+        steps.push(Step::Reply(label_report(2, &[0xFF; 16])));
+        steps.push(Step::Reply(label_report(16, b"sixteen bytes!!!")));
+        steps.push(Step::Timeout);
+        steps.extend(frames("getkeylabels").into_iter().map(Step::ExpectWrite));
+        steps.push(Step::Reply(label_report(25, b"backup")));
+        steps.push(Step::Reply(label_report(31, b"deploy key")));
+        steps.push(Step::Reply(label_report(44, &[])));
+        let mut ok = device(steps);
+        assert_eq!(
+            ok.slot_labels().unwrap(),
+            [
+                SlotLabel {
+                    slot: "1a".parse().unwrap(),
+                    label: Some("GitHub".into())
+                },
+                SlotLabel {
+                    slot: "2a".parse().unwrap(),
+                    label: None
+                },
+                SlotLabel {
+                    slot: "4b".parse().unwrap(),
+                    label: Some("sixteen bytes!!!".into())
+                },
+            ]
+        );
+        assert_eq!(
+            ok.key_labels().unwrap(),
+            [
+                KeyLabel {
+                    slot: "RSA1".parse().unwrap(),
+                    label: Some("backup".into())
+                },
+                KeyLabel {
+                    slot: "ECC3".parse().unwrap(),
+                    label: Some("deploy key".into())
+                },
+                KeyLabel {
+                    slot: "ECC16".parse().unwrap(),
+                    label: None
+                },
+            ]
+        );
+        ok.into_transport().assert_done();
+    }
+
+    #[test]
+    fn refusals_are_translated_and_drained() {
+        let ecc = [7u8; 32];
+        let mut steps = Vec::new();
+        // An RSA upload outside config mode is refused once per report;
+        // all five refusals are consumed.
+        let rsa = input("rsa2048_hex");
+        steps.extend(
+            frames("setkey_rsa1_2048_sign")
+                .into_iter()
+                .map(Step::ExpectWrite),
+        );
+        steps.extend((0..5).map(|_| Step::Reply(text("Error not in config mode"))));
+        steps.push(Step::ExpectWrite(
+            *field_report(Opcode::SetPriv, 103, 0x41, &ecc).unwrap(),
+        ));
+        steps.push(Step::Reply(text("Error device locked")));
+        steps.extend(expect(
+            "setslot_2a_label",
+            "Error OnlyKey must be initialized first",
+        ));
+        steps.extend(expect(
+            "wipekey_ecc3",
+            "Error no ECC Private Key set in this slot",
+        ));
+        let mut ok = device(steps);
+        assert!(matches!(
+            ok.set_rsa_key(RsaSlot::new(1).unwrap(), KeyUsage::SIGN, &rsa),
+            Err(DeviceError::ConfigModeRequired)
+        ));
+        assert!(matches!(
+            ok.set_ecc_key(
+                EccSlot::new(3).unwrap(),
+                EccKeyType::Ed25519,
+                KeyUsage::SIGN,
+                &ecc
+            ),
+            Err(DeviceError::Locked)
+        ));
+        assert!(matches!(
+            ok.set_slot_field("2a".parse().unwrap(), &SlotField::Label("GitHub")),
+            Err(DeviceError::Uninitialized)
+        ));
+        assert!(matches!(
+            ok.wipe_key("ECC3".parse().unwrap()),
+            Err(DeviceError::Firmware(_))
+        ));
+        ok.into_transport().assert_done();
+    }
+
+    #[test]
+    fn bad_values_are_refused_before_sending() {
+        let mut ok = device(vec![]);
+        let slot: ButtonSlot = "1a".parse().unwrap();
+        let refused = |r: Result<String, DeviceError>| matches!(r, Err(DeviceError::Manage(_)));
+        assert!(refused(
+            ok.set_slot_field(slot, &SlotField::Label("seventeen bytes!!"))
+        ));
+        assert!(refused(
+            ok.set_slot_field(slot, &SlotField::Url(&"u".repeat(54)))
+        ));
+        assert!(refused(
+            ok.set_slot_field(slot, &SlotField::Username("a\0b"))
+        ));
+        assert!(refused(ok.set_slot_field(slot, &SlotField::Delay1(10))));
+        assert!(refused(ok.set_slot_field(slot, &SlotField::TypeSpeed(0))));
+        assert!(refused(
+            ok.set_slot_field(slot, &SlotField::TotpSecret(&[1, 2, 0]))
+        ));
+        assert!(refused(ok.set_slot_field(
+            slot,
+            &SlotField::TotpSecret(&[1, 0, 0, 0, 0, 2])
+        )));
+        assert!(refused(ok.apply_setting(Setting::TouchSense(1))));
+        assert!(refused(ok.apply_setting(Setting::KeyboardLayout(29))));
+        assert!(refused(ok.apply_setting(Setting::LedBrightness(0))));
+        let mut marked = [1u8; 32];
+        marked[..8].fill(0xFF);
+        assert!(refused(ok.set_ecc_key(
+            EccSlot::new(1).unwrap(),
+            EccKeyType::Ed25519,
+            KeyUsage::SIGN,
+            &marked
+        )));
+        assert!(refused(ok.set_rsa_key(
+            RsaSlot::new(1).unwrap(),
+            KeyUsage::SIGN,
+            &[1; 384]
+        )));
+        assert!(refused(ok.set_hmac_key(HmacSlot::new(1).unwrap(), &[])));
+        assert!(refused(
+            ok.set_hmac_key(HmacSlot::new(1).unwrap(), &[1; 33])
+        ));
+    }
+
+    #[test]
+    fn base32_decodes_totp_secrets() {
+        assert_eq!(
+            *totp_secret_from_base32("JBSWY3DPEHPK3PXP").unwrap(),
+            b"Hello!\xde\xad\xbe\xef"
+        );
+        assert_eq!(*totp_secret_from_base32("MZXW6===").unwrap(), b"foo");
+        assert_eq!(*totp_secret_from_base32("mzxw 6").unwrap(), b"foo");
+        assert!(totp_secret_from_base32("MZ1W").is_err());
+    }
+}

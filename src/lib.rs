@@ -50,6 +50,9 @@
 //! - [`identity`], [`keys`]: identity parsing and hashing, curves and slots
 //!   ([`KeySpec`]), SSH encoding.
 //! - [`challenge`]: how the 3-digit challenge reaches the user.
+//! - [`manage`]: the rest of the command interface, as used by the Python
+//!   `onlykey-cli`: slot and key labels, button-slot fields, device
+//!   settings, and writing, generating and wiping stored keys.
 //! - [`fido`]: the CTAPHID/CTAP2 client that signs with a FIDO authenticator
 //!   when an `sk-` key is served.
 //!
@@ -61,6 +64,7 @@ pub mod device;
 pub mod fido;
 pub mod identity;
 pub mod keys;
+pub mod manage;
 pub mod protocol;
 pub mod transport;
 

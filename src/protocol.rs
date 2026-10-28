@@ -26,13 +26,19 @@ pub const DERIVED_KEY_SLOT: u8 = 132;
 /// A single HID report.
 pub type Report = [u8; REPORT_SIZE];
 
-/// Request opcodes the agent uses.
+/// Request opcodes of the command interface: the three the agent uses, and
+/// the management requests of [`crate::manage`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[repr(u8)]
 pub enum Opcode {
     SetTime = 0xE4,
+    GetLabels = 0xE5,
+    SetSlot = 0xE6,
+    WipeSlot = 0xE7,
     GetPubKey = 0xEC,
     Sign = 0xED,
+    WipePriv = 0xEE,
+    SetPriv = 0xEF,
 }
 
 #[derive(Debug, Error, PartialEq, Eq)]
@@ -157,6 +163,14 @@ fn ascii_text(report: &Report) -> Option<&str> {
         return None;
     }
     std::str::from_utf8(text).ok()
+}
+
+/// The text of a reply report: bytes up to the first NUL, with anything that
+/// is not UTF-8 replaced. Unlike [`classify_response`] this accepts any
+/// bytes, for replies known to be text such as "Successfully set Label".
+pub fn report_text(report: &Report) -> String {
+    let end = report.iter().position(|&b| b == 0).unwrap_or(REPORT_SIZE);
+    String::from_utf8_lossy(&report[..end]).trim().to_owned()
 }
 
 /// Classify an input report.

@@ -45,6 +45,10 @@ pub enum DeviceError {
     },
     #[error("RSA reply of {0} bytes is neither a 2048- nor a 4096-bit value")]
     RsaLength(usize),
+    #[error(transparent)]
+    Manage(#[from] crate::manage::ManageError),
+    #[error("OnlyKey must be in config mode for this; put it in config mode and try again")]
+    ConfigModeRequired,
 }
 
 /// How long to wait at each stage. Defaults follow the Python agent; tests
@@ -330,6 +334,93 @@ impl<T: HidTransport> OnlyKey<T> {
         }
     }
 
+    /// Send `reports` in order.
+    pub(crate) fn write_reports(&mut self, reports: &[Report]) -> Result<(), DeviceError> {
+        for report in reports {
+            self.transport.write_report(report)?;
+        }
+        Ok(())
+    }
+
+    pub(crate) fn timeouts(&self) -> &Timeouts {
+        &self.timeouts
+    }
+
+    /// Wait for the firmware's text answer to a management request. A
+    /// "Successfully ..." reply is returned; anything else becomes an error,
+    /// after any further replies already on their way are drained so they
+    /// cannot be taken for the answer to the next request.
+    pub(crate) fn await_confirmation(&mut self, timeout: Duration) -> Result<String, DeviceError> {
+        let reply = match await_response(&mut self.transport, &self.timeouts, timeout)? {
+            Response::Data(report) => protocol::report_text(&report),
+            Response::DeviceError(text) => text,
+            Response::Status(DeviceStatus::Locked) => return Err(DeviceError::Locked),
+            Response::Status(DeviceStatus::Uninitialized) => {
+                return Err(DeviceError::Uninitialized);
+            }
+            Response::Status(DeviceStatus::Unlocked { .. }) | Response::Filler => {
+                return Err(DeviceError::NoResponse(timeout));
+            }
+        };
+        tracing::debug!(%reply, "management reply");
+        if reply.starts_with("Successfully") {
+            Ok(reply)
+        } else {
+            self.drain();
+            Err(firmware_error(reply))
+        }
+    }
+
+    /// [`Self::await_confirmation`] for a request answered by several
+    /// replies: the first within `timeout`, then more until the token has
+    /// been quiet for [`Timeouts::gap`].
+    pub(crate) fn await_confirmations(
+        &mut self,
+        timeout: Duration,
+    ) -> Result<Vec<String>, DeviceError> {
+        let mut replies = vec![self.await_confirmation(timeout)?];
+        loop {
+            match self.await_confirmation(self.timeouts.gap) {
+                Ok(reply) => replies.push(reply),
+                Err(DeviceError::NoResponse(_)) => return Ok(replies),
+                Err(e) => return Err(e),
+            }
+        }
+    }
+
+    /// Up to `max` data reports: the first within `timeout`, then more until
+    /// the token has been quiet for [`Timeouts::gap`].
+    pub(crate) fn await_reports(
+        &mut self,
+        timeout: Duration,
+        max: usize,
+    ) -> Result<Vec<Report>, DeviceError> {
+        let mut reports = vec![self.await_data(timeout)?];
+        while reports.len() < max {
+            match await_response(&mut self.transport, &self.timeouts, self.timeouts.gap) {
+                Ok(Response::Data(report)) => reports.push(report),
+                Ok(Response::DeviceError(text)) => return Err(firmware_error(text)),
+                Ok(Response::Status(_) | Response::Filler) | Err(DeviceError::NoResponse(_)) => {
+                    break;
+                }
+                Err(e) => return Err(e),
+            }
+        }
+        Ok(reports)
+    }
+
+    /// Read and discard replies until the token has been quiet for
+    /// [`Timeouts::gap`]. A rejected multi-report request is answered once
+    /// per report.
+    fn drain(&mut self) {
+        for _ in 0..32 {
+            match await_response(&mut self.transport, &self.timeouts, self.timeouts.gap) {
+                Ok(response) => tracing::debug!(?response, "discarding queued reply"),
+                Err(_) => return,
+            }
+        }
+    }
+
     /// Give the transport back, e.g. to close it.
     pub fn into_transport(self) -> T {
         self.transport
@@ -364,6 +455,12 @@ fn firmware_error(text: String) -> DeviceError {
         DeviceError::WrongChallenge
     } else if text.starts_with("Timeout") {
         DeviceError::ConfirmationTimeout
+    } else if text.contains("device locked") {
+        DeviceError::Locked
+    } else if text.contains("not in config mode") {
+        DeviceError::ConfigModeRequired
+    } else if text.starts_with("No PIN set") || text.contains("must be initialized first") {
+        DeviceError::Uninitialized
     } else {
         DeviceError::Firmware(text)
     }
