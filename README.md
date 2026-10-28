@@ -704,7 +704,9 @@ cargo clippy --workspace --all-targets
 ```
 
 `tests/goldens.json` holds vectors recorded from the Python implementation
-(identity hashes, HID frames, challenge digits, `.pub` lines). The end-to-end
+(identity hashes, HID frames, challenge digits, `.pub` lines). Its
+management frames come from `tests/record_manage_frames.py`, which drives the
+Python `onlykey` client against a fake device and rewrites them. The end-to-end
 tests run the real agent against a fake token that actually signs.
 
 With hardware attached:
