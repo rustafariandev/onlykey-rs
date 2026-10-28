@@ -14,6 +14,10 @@ okagent \- SSH agent backed by an OnlyKey hardware token
 .YS
 .SY okagent
 .RI [ options ]
+.B slots
+.YS
+.SY okagent
+.RI [ options ]
 .B load-resident
 .RB [ \-\-socket
 .IR path ]
@@ -372,6 +376,28 @@ Exits with status 1 when no device is listed.
 The path is what
 .B \-\-fido\-device
 expects.
+.TP
+.B slots
+List the stored-key slots of the attached OnlyKey, RSA1 to RSA4 and then ECC1
+to ECC16, one per line: the slot, the key type
+.RB ( ed25519 ,
+.BR nistp256 ,
+.BR secp256k1 ,
+.BR rsa\-2048 ,
+.BR rsa\-4096 ,
+or
+.B empty
+when the slot holds no key), the SHA256 fingerprint of its public key
+.RB ( \-
+for an empty slot or a secp256k1 key, which SSH cannot use), and the label the
+OnlyKey app gave the slot.
+The fingerprint is the one
+.B ssh\-keygen \-l
+prints for the key okagent serves from that slot with
+.BR \-\-slot .
+The token must be unlocked.
+It blinks once for each empty slot, as it does whenever an empty slot is
+asked for its key.
 .TP
 .BI pubkey " " [ identity \fR.\|.\|.]
 Print the public key of each identity, one per line, in

@@ -15,8 +15,9 @@ use onlykey_agent::device::{OnlyKey, Timeouts};
 use onlykey_agent::fido::credman;
 use onlykey_agent::fido::ctaphid::CtapHid;
 use onlykey_agent::fido::pin;
-use onlykey_agent::identity::{Curve, Identity, KeyKind, KeySpec, Slot};
-use onlykey_agent::protocol::DeviceStatus;
+use onlykey_agent::identity::{Curve, EccSlot, Identity, KeyKind, KeySpec, RsaSlot, Slot};
+use onlykey_agent::manage::StoredPublicKey;
+use onlykey_agent::protocol::{DeviceStatus, RawPublicKey};
 use onlykey_agent::ssh_key::HashAlg;
 use onlykey_agent::ssh_key::PublicKey;
 use onlykey_agent::transport::{
@@ -121,6 +122,8 @@ pub enum Cmd {
     Status,
     /// List attached OnlyKeys and FIDO security keys.
     Devices(DevicesArgs),
+    /// List the OnlyKey's RSA and ECC slots: key type, fingerprint and label.
+    Slots,
     /// Print public keys in authorized_keys format.
     Pubkey(PubkeyArgs),
     /// Add the SSH keys stored on FIDO security keys (resident keys) to the
@@ -599,6 +602,7 @@ pub fn main(cli: Cli) -> Result<ExitCode> {
     match cli.command {
         Cmd::Status => status(&ctx),
         Cmd::Devices(args) => devices(&args),
+        Cmd::Slots => slots(&ctx),
         Cmd::Pubkey(args) => pubkey(&ctx, &args.identities),
         Cmd::LoadResident(args) => load_resident(&ctx, &args),
         Cmd::Serve(args) => serve(&ctx, args),
@@ -657,7 +661,7 @@ impl Cmd {
             | Cmd::Mosh(SshArgs { key, agent, .. })
             | Cmd::SshCopyId(SshCopyIdArgs { key, agent, .. })
             | Cmd::DebugSign(DebugSignArgs { key, agent, .. }) => (key.clone(), agent.clone()),
-            Cmd::Status | Cmd::Devices(_) | Cmd::Completions(_) => {
+            Cmd::Status | Cmd::Devices(_) | Cmd::Slots | Cmd::Completions(_) => {
                 (KeyArgs::default(), AgentArgs::default())
             }
         }
@@ -797,6 +801,60 @@ fn format_entry(entry: &DeviceEntry, width: usize) -> String {
         line.push_str(" (OnlyKey FIDO interface)");
     }
     line
+}
+
+/// One `slots` line per RSA and ECC slot, RSA1 first as in the OnlyKey app.
+fn slots(ctx: &Context_) -> Result<ExitCode> {
+    let mut device = OnlyKey::open_with_timeouts(ctx.timeouts)?;
+    let text: String = slot_lines(&mut device)?
+        .iter()
+        .map(|line| format!("{line}\n"))
+        .collect();
+    match std::io::stdout().write_all(text.as_bytes()) {
+        Ok(()) => Ok(ExitCode::SUCCESS),
+        Err(e) if e.kind() == std::io::ErrorKind::BrokenPipe => Ok(ExitCode::SUCCESS),
+        Err(e) => Err(e.into()),
+    }
+}
+
+/// Every stored-key slot: name, key type (`empty` when it holds none), SHA256
+/// fingerprint (`-` when there is no SSH key) and label, in aligned columns.
+fn slot_lines<T: HidTransport>(device: &mut OnlyKey<T>) -> Result<Vec<String>> {
+    let labels = device.key_labels()?;
+    let all_slots = (RsaSlot::MIN..=RsaSlot::MAX)
+        .filter_map(|n| RsaSlot::new(n).ok().map(Slot::Rsa))
+        .chain((EccSlot::MIN..=EccSlot::MAX).filter_map(|n| EccSlot::new(n).ok().map(Slot::Ecc)));
+    let mut rows = Vec::new();
+    for slot in all_slots {
+        let (kind, fingerprint) = match device.stored_public_key(slot)? {
+            None => ("empty".to_owned(), "-".to_owned()),
+            Some(StoredPublicKey::Secp256k1(_)) => ("secp256k1".to_owned(), "-".to_owned()),
+            Some(StoredPublicKey::Ssh(raw)) => {
+                let kind = match &raw {
+                    RawPublicKey::Ed25519(_) => "ed25519".to_owned(),
+                    RawPublicKey::NistP256(_) => "nistp256".to_owned(),
+                    RawPublicKey::Rsa(modulus) => format!("rsa-{}", modulus.len() * 8),
+                };
+                let key = onlykey_agent::keys::public_key(&raw, "")?;
+                (kind, key.fingerprint(HashAlg::Sha256).to_string())
+            }
+        };
+        let label = labels
+            .iter()
+            .find(|l| l.slot == slot)
+            .and_then(|l| l.label.clone())
+            .unwrap_or_default();
+        rows.push((slot.to_string(), kind, fingerprint, label));
+    }
+    let width = rows.iter().map(|r| r.2.len()).max().unwrap_or(0);
+    Ok(rows
+        .into_iter()
+        .map(|(slot, kind, fingerprint, label)| {
+            format!("{slot:<5}  {kind:<9}  {fingerprint:<width$}  {label}")
+                .trim_end()
+                .to_owned()
+        })
+        .collect())
 }
 
 fn pubkey(ctx: &Context_, args: &IdentityArgs) -> Result<ExitCode> {
@@ -2286,5 +2344,100 @@ mod tests {
             labels(&ctx, &base, &[]),
             ["<ssh://git@github.com|ed25519|ECC3>"]
         );
+    }
+
+    #[test]
+    fn slots_lists_type_fingerprint_and_label() {
+        use onlykey_agent::protocol::{Opcode, Report, encode_report, getpubkey_report};
+        use onlykey_agent::transport::fake::{ScriptedTransport, Step};
+
+        fn text(s: &str) -> Report {
+            let mut r = [0u8; 64];
+            r[..s.len()].copy_from_slice(s.as_bytes());
+            r
+        }
+        fn label(number: u8, label: &str) -> Report {
+            let mut r = [0u8; 64];
+            r[0] = number;
+            r[1] = b'|';
+            r[2..2 + label.len()].copy_from_slice(label.as_bytes());
+            r
+        }
+        let getpubkey = |slot: u8| Step::ExpectWrite(getpubkey_report(slot, 0, &[0; 32]));
+        let empty = |what: &str| {
+            Step::Reply(text(&format!(
+                "Error no {what} Private Key set in this slot"
+            )))
+        };
+
+        let mut ed25519 = [0u8; 64];
+        ed25519[..32].fill(0x42);
+        // The generator points of P-256 and secp256k1, without the 0x04.
+        let hex64 = |s: &str| -> Report {
+            std::array::from_fn(|i| u8::from_str_radix(&s[2 * i..2 * i + 2], 16).unwrap())
+        };
+        let p256 = hex64(concat!(
+            "6b17d1f2e12c4247f8bce6e563a440f277037d812deb33a0f4a13945d898c296",
+            "4fe342e2fe1a7f9b8ee7eb4a7c0f9e162bce33576b315ececbb6406837bf51f5"
+        ));
+        let k1 = hex64(concat!(
+            "79be667ef9dcbbac55a06295ce870b07029bfcdb2dce28d959f2815b16f81798",
+            "483ada7726a3c4655da4fbfc0e1108a8fd17b448a68554199c47d08ffb10d4b8"
+        ));
+        let modulus: Vec<Report> = (0..4u8)
+            .map(|i| std::array::from_fn(|j| 0xC1 ^ i ^ j as u8))
+            .collect();
+
+        let mut steps = vec![
+            Step::ExpectWrite(encode_report(Opcode::GetLabels, Some(b'k'), None, &[]).unwrap()),
+            Step::Reply(label(25, "backup")),
+            Step::Reply(label(29, "deploy key")),
+            Step::Reply(label(31, "wallet")),
+            Step::Timeout,
+            getpubkey(1),
+        ];
+        steps.extend(modulus.iter().map(|r| Step::Reply(*r)));
+        for slot in 2..=4 {
+            steps.extend([getpubkey(slot), empty("RSA")]);
+        }
+        steps.extend([getpubkey(101), Step::Reply(ed25519)]);
+        steps.extend([getpubkey(102), Step::Reply(p256)]);
+        steps.extend([getpubkey(103), Step::Reply(k1)]);
+        for slot in 104..=116 {
+            steps.extend([getpubkey(slot), empty("ECC")]);
+        }
+        let timeouts = Timeouts {
+            connect: Duration::from_millis(10),
+            connect_retry: Duration::from_millis(1),
+            poll: Duration::from_millis(1),
+            status: Duration::from_millis(50),
+            pubkey: Duration::from_millis(50),
+            sign: Duration::from_millis(50),
+            gap: Duration::from_millis(20),
+        };
+        let status = DeviceStatus::Unlocked {
+            version: "v3.0.4-prodc".into(),
+        };
+        let mut device = OnlyKey::from_parts(ScriptedTransport::new(steps), status, timeouts);
+        let lines = slot_lines(&mut device).unwrap();
+        device.into_transport().assert_done();
+
+        let fingerprint = |raw: RawPublicKey| {
+            onlykey_agent::keys::public_key(&raw, "")
+                .unwrap()
+                .fingerprint(HashAlg::Sha256)
+                .to_string()
+        };
+        let rsa = fingerprint(RawPublicKey::Rsa(modulus.concat()));
+        let ed = fingerprint(RawPublicKey::Ed25519([0x42; 32]));
+        let p = fingerprint(RawPublicKey::NistP256(p256));
+        let w = rsa.len();
+        assert_eq!(lines.len(), 20);
+        assert_eq!(lines[0], format!("RSA1   rsa-2048   {rsa:<w$}  backup"));
+        assert_eq!(lines[1], "RSA2   empty      -");
+        assert_eq!(lines[4], format!("ECC1   ed25519    {ed:<w$}  deploy key"));
+        assert_eq!(lines[5], format!("ECC2   nistp256   {p}"));
+        assert_eq!(lines[6], format!("ECC3   secp256k1  {:<w$}  wallet", "-"));
+        assert_eq!(lines[19], "ECC16  empty      -");
     }
 }

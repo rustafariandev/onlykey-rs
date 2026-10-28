@@ -33,7 +33,7 @@
 
 use crate::device::{DeviceError, OnlyKey};
 use crate::identity::{Curve, EccSlot, IdentityError, RsaSlot, Slot};
-use crate::protocol::{self, CHUNK_SIZE, Opcode, REPORT_SIZE, Report};
+use crate::protocol::{self, CHUNK_SIZE, Opcode, REPORT_SIZE, RSA_LENGTHS, RawPublicKey, Report};
 use crate::transport::HidTransport;
 use std::fmt;
 use std::ops::BitOr;
@@ -587,6 +587,23 @@ fn parse_label(report: &Report) -> Option<(u8, Option<String>)> {
     Some((report[0], (!label.is_empty()).then_some(label)))
 }
 
+/// The public half of the key in an ECC or RSA slot.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum StoredPublicKey {
+    /// A key SSH can use: ed25519, nistp256 or RSA.
+    Ssh(RawPublicKey),
+    /// A secp256k1 key, which SSH has no algorithm for: `X || Y`.
+    Secp256k1([u8; 64]),
+}
+
+/// Whether a firmware error means the slot holds no key: "Error no ECC
+/// Private Key set in this slot", its RSA twin, or the older "Error no key
+/// set in this slot".
+fn is_empty_slot_error(error: &DeviceError) -> bool {
+    matches!(error, DeviceError::Firmware(text)
+        if text.starts_with("Error no ") && text.ends_with("set in this slot"))
+}
+
 /// Decode a TOTP secret as shown by websites: RFC 4648 base32, case and
 /// spaces ignored, padding optional.
 pub fn totp_secret_from_base32(s: &str) -> Result<Zeroizing<Vec<u8>>, ManageError> {
@@ -611,6 +628,53 @@ pub fn totp_secret_from_base32(s: &str) -> Result<Zeroizing<Vec<u8>>, ManageErro
 }
 
 impl<T: HidTransport> OnlyKey<T> {
+    /// The public key in a stored slot, whatever kind it is, or `None` when
+    /// the slot is empty. Unlike [`OnlyKey::public_key`] this needs no
+    /// identity and no curve: the reply's shape says which key it is. The
+    /// token blinks for each empty slot it is asked about.
+    pub fn stored_public_key(
+        &mut self,
+        slot: Slot,
+    ) -> Result<Option<StoredPublicKey>, DeviceError> {
+        self.require_unlocked()?;
+        // The firmware reads an RSA slot only when the tag byte is 0, and
+        // ignores the tag and the hash for an ECC slot.
+        self.write_reports(&[protocol::getpubkey_report(slot.device_slot(), 0, &[0; 32])])?;
+        let timeout = self.timeouts().pubkey;
+        let reply = match slot {
+            Slot::Rsa(_) => self.await_data_all(timeout).and_then(|modulus| {
+                if RSA_LENGTHS.contains(&modulus.len()) {
+                    Ok(StoredPublicKey::Ssh(RawPublicKey::Rsa(modulus)))
+                } else {
+                    Err(DeviceError::RsaLength(modulus.len()))
+                }
+            }),
+            Slot::Ecc(_) => self.await_data(timeout).map(|report| {
+                match protocol::pubkey_report_curve(&report) {
+                    Curve::Ed25519 => {
+                        StoredPublicKey::Ssh(protocol::parse_pubkey_report(Curve::Ed25519, &report))
+                    }
+                    // P-256 and secp256k1 replies look alike; only a point
+                    // on P-256 is a P-256 key.
+                    Curve::NistP256 => {
+                        let mut sec1 = [0x04; 65];
+                        sec1[1..].copy_from_slice(&report);
+                        if p256::PublicKey::from_sec1_bytes(&sec1).is_ok() {
+                            StoredPublicKey::Ssh(RawPublicKey::NistP256(report))
+                        } else {
+                            StoredPublicKey::Secp256k1(report)
+                        }
+                    }
+                }
+            }),
+        };
+        match reply {
+            Ok(key) => Ok(Some(key)),
+            Err(e) if is_empty_slot_error(&e) => Ok(None),
+            Err(e) => Err(e),
+        }
+    }
+
     /// The labels of the twelve button slots, in wire order (1a to 6a, then
     /// 1b to 6b). With the second profile active the firmware answers for
     /// that profile's slots.
@@ -1155,6 +1219,76 @@ mod tests {
         assert!(matches!(
             ok.wipe_key("ECC3".parse().unwrap()),
             Err(DeviceError::Firmware(_))
+        ));
+        ok.into_transport().assert_done();
+    }
+
+    #[test]
+    fn stored_public_keys_are_told_apart() {
+        let request = |slot: u8| Step::ExpectWrite(protocol::getpubkey_report(slot, 0, &[0; 32]));
+        let mut ed25519 = [0u8; 64];
+        ed25519[..32].fill(0x42);
+        // The SEC1 generator points of P-256 and secp256k1, without the 0x04.
+        let p256: Report = hex::decode(concat!(
+            "6b17d1f2e12c4247f8bce6e563a440f277037d812deb33a0f4a13945d898c296",
+            "4fe342e2fe1a7f9b8ee7eb4a7c0f9e162bce33576b315ececbb6406837bf51f5"
+        ))
+        .unwrap()
+        .try_into()
+        .unwrap();
+        let k1: Report = hex::decode(concat!(
+            "79be667ef9dcbbac55a06295ce870b07029bfcdb2dce28d959f2815b16f81798",
+            "483ada7726a3c4655da4fbfc0e1108a8fd17b448a68554199c47d08ffb10d4b8"
+        ))
+        .unwrap()
+        .try_into()
+        .unwrap();
+        let modulus: Vec<Report> = (0..4u8).map(|i| [0xA0 | i; 64]).collect();
+        let mut steps = vec![request(101), Step::Reply(ed25519)];
+        steps.extend([request(102), Step::Reply(p256)]);
+        steps.extend([request(103), Step::Reply(k1)]);
+        steps.extend([
+            request(104),
+            Step::Reply(text("Error no ECC Private Key set in this slot")),
+        ]);
+        steps.push(request(1));
+        // Uniform reports are filler, so make each one differ inside.
+        steps.extend(modulus.iter().map(|r| {
+            let mut r = *r;
+            r[10] = 0;
+            Step::Reply(r)
+        }));
+        steps.extend([
+            request(2),
+            Step::Reply(text("Error no RSA Private Key set in this slot")),
+        ]);
+        steps.extend([request(3), Step::Reply(text("Error device locked"))]);
+        let mut ok = device(steps);
+        let ecc = |n| Slot::Ecc(EccSlot::new(n).unwrap());
+        let rsa = |n| Slot::Rsa(RsaSlot::new(n).unwrap());
+        assert_eq!(
+            ok.stored_public_key(ecc(1)).unwrap(),
+            Some(StoredPublicKey::Ssh(RawPublicKey::Ed25519([0x42; 32])))
+        );
+        assert_eq!(
+            ok.stored_public_key(ecc(2)).unwrap(),
+            Some(StoredPublicKey::Ssh(RawPublicKey::NistP256(p256)))
+        );
+        assert_eq!(
+            ok.stored_public_key(ecc(3)).unwrap(),
+            Some(StoredPublicKey::Secp256k1(k1))
+        );
+        assert_eq!(ok.stored_public_key(ecc(4)).unwrap(), None);
+        let Some(StoredPublicKey::Ssh(RawPublicKey::Rsa(n))) =
+            ok.stored_public_key(rsa(1)).unwrap()
+        else {
+            panic!("expected an RSA key");
+        };
+        assert_eq!(n.len(), 256);
+        assert_eq!(ok.stored_public_key(rsa(2)).unwrap(), None);
+        assert!(matches!(
+            ok.stored_public_key(rsa(3)),
+            Err(DeviceError::Locked)
         ));
         ok.into_transport().assert_done();
     }

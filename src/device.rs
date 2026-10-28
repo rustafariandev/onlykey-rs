@@ -170,7 +170,7 @@ impl<T: HidTransport> OnlyKey<T> {
         }
     }
 
-    fn require_unlocked(&self) -> Result<&str, DeviceError> {
+    pub(crate) fn require_unlocked(&self) -> Result<&str, DeviceError> {
         match &self.status {
             DeviceStatus::Unlocked { version } => Ok(version),
             DeviceStatus::Locked => Err(DeviceError::Locked),
@@ -303,7 +303,7 @@ impl<T: HidTransport> OnlyKey<T> {
     /// more until the token has been quiet for [`Timeouts::gap`]. The only
     /// such replies are RSA values, so one longer than the longest of those
     /// is refused rather than read for as long as the device keeps sending.
-    fn await_data_all(&mut self, timeout: Duration) -> Result<Vec<u8>, DeviceError> {
+    pub(crate) fn await_data_all(&mut self, timeout: Duration) -> Result<Vec<u8>, DeviceError> {
         let max = RSA_LENGTHS.iter().copied().max().unwrap_or_default();
         let mut out = self.await_data(timeout)?.to_vec();
         loop {
@@ -322,7 +322,7 @@ impl<T: HidTransport> OnlyKey<T> {
     }
 
     /// Wait for a binary report, translating firmware errors.
-    fn await_data(&mut self, timeout: Duration) -> Result<Report, DeviceError> {
+    pub(crate) fn await_data(&mut self, timeout: Duration) -> Result<Report, DeviceError> {
         match await_response(&mut self.transport, &self.timeouts, timeout)? {
             Response::Data(report) => Ok(report),
             Response::DeviceError(text) => Err(firmware_error(text)),
