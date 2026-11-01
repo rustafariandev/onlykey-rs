@@ -155,14 +155,19 @@ pub enum Response {
     Data(Report),
 }
 
-/// Decode the ASCII portion of a report: bytes up to the first NUL.
+/// Decode the ASCII text that opens a report: the leading run of printable
+/// bytes. Firmware status replies can carry binary bytes after the text
+/// without a NUL between them (`UNLOCKEDv3.0.4-pr` then `0xA3 0x00 ...`),
+/// so the text ends at the first non-printable byte, not the first NUL.
 fn ascii_text(report: &Report) -> Option<&str> {
-    let end = report.iter().position(|&b| b == 0).unwrap_or(REPORT_SIZE);
-    let text = &report[..end];
-    if text.is_empty() || !text.iter().all(|b| b.is_ascii_graphic() || *b == b' ') {
+    let end = report
+        .iter()
+        .position(|b| !(b.is_ascii_graphic() || *b == b' '))
+        .unwrap_or(REPORT_SIZE);
+    if end == 0 {
         return None;
     }
-    std::str::from_utf8(text).ok()
+    std::str::from_utf8(&report[..end]).ok()
 }
 
 /// The text of a reply report: bytes up to the first NUL, with anything that
@@ -396,6 +401,19 @@ mod tests {
         let mut r = [0u8; REPORT_SIZE];
         r[..s.len()].copy_from_slice(s.as_bytes());
         r
+    }
+
+    #[test]
+    fn classifies_status_with_binary_tail() {
+        // A real settime reply: the text runs straight into binary bytes.
+        let mut r = text_report("UNLOCKEDv3.0.4-pr");
+        r[17..21].copy_from_slice(&[0xA3, 0x00, 0x1F, 0x72]);
+        assert_eq!(
+            classify_response(&r),
+            Response::Status(DeviceStatus::Unlocked {
+                version: "v3.0.4-pr".into()
+            })
+        );
     }
 
     #[test]
