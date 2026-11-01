@@ -860,7 +860,8 @@ impl SlotView {
 }
 
 /// The requested stored-key slots, or all of them when none is requested,
-/// each once in the order first named: name and label. When `view` reads the
+/// each once in the order first named, under a header line: name and label.
+/// When `view` reads the
 /// keys, also the key type (`empty` when it holds none) and, if asked for,
 /// the SHA256 fingerprint (`-` when there is no SSH key), in aligned columns;
 /// with `view.public_key` a slot holding an SSH key is followed by its public
@@ -897,13 +898,13 @@ fn slot_lines<T: HidTransport>(
             .unwrap_or_default()
     };
     if !view.reads_keys() {
-        return Ok(wanted
-            .into_iter()
-            .map(|slot| {
-                format!("{:<5}  {}", slot.to_string(), label_of(slot))
-                    .trim_end()
-                    .to_owned()
-            })
+        return Ok(std::iter::once(("SLOT".to_owned(), "LABEL".to_owned()))
+            .chain(
+                wanted
+                    .into_iter()
+                    .map(|slot| (slot.to_string(), label_of(slot))),
+            )
+            .map(|(slot, label)| format!("{slot:<5}  {label}").trim_end().to_owned())
             .collect());
     }
     let mut rows = Vec::new();
@@ -933,9 +934,21 @@ fn slot_lines<T: HidTransport>(
             public_key,
         ));
     }
-    let width = rows.iter().map(|r| r.2.len()).max().unwrap_or(0);
-    Ok(rows
-        .into_iter()
+    let header = (
+        "SLOT".to_owned(),
+        "TYPE".to_owned(),
+        "FINGERPRINT".to_owned(),
+        "LABEL".to_owned(),
+        None,
+    );
+    let width = rows
+        .iter()
+        .map(|r| r.2.len())
+        .max()
+        .unwrap_or(0)
+        .max(header.2.len());
+    Ok(std::iter::once(header)
+        .chain(rows)
         .flat_map(|(slot, kind, fingerprint, label, public_key)| {
             let line = if view.fingerprint {
                 format!("{slot:<5}  {kind:<9}  {fingerprint:<width$}  {label}")
@@ -2529,13 +2542,17 @@ mod tests {
         let ed = fingerprint(RawPublicKey::Ed25519([0x42; 32]));
         let p = fingerprint(RawPublicKey::NistP256(p256));
         let w = rsa.len();
-        assert_eq!(lines.len(), 20);
-        assert_eq!(lines[0], format!("RSA1   rsa-2048   {rsa:<w$}  backup"));
-        assert_eq!(lines[1], "RSA2   empty      -");
-        assert_eq!(lines[4], format!("ECC1   ed25519    {ed:<w$}  deploy key"));
-        assert_eq!(lines[5], format!("ECC2   nistp256   {p}"));
-        assert_eq!(lines[6], format!("ECC3   secp256k1  {:<w$}  wallet", "-"));
-        assert_eq!(lines[19], "ECC16  empty      -");
+        assert_eq!(lines.len(), 21);
+        assert_eq!(
+            lines[0],
+            format!("SLOT   TYPE       {:<w$}  LABEL", "FINGERPRINT")
+        );
+        assert_eq!(lines[1], format!("RSA1   rsa-2048   {rsa:<w$}  backup"));
+        assert_eq!(lines[2], "RSA2   empty      -");
+        assert_eq!(lines[5], format!("ECC1   ed25519    {ed:<w$}  deploy key"));
+        assert_eq!(lines[6], format!("ECC2   nistp256   {p}"));
+        assert_eq!(lines[7], format!("ECC3   secp256k1  {:<w$}  wallet", "-"));
+        assert_eq!(lines[20], "ECC16  empty      -");
     }
 
     #[test]
@@ -2572,7 +2589,7 @@ mod tests {
         .unwrap();
         // No public key was asked for, so nothing else was sent.
         device.into_transport().assert_done();
-        assert_eq!(lines, ["RSA1   backup", "ECC16"]);
+        assert_eq!(lines, ["SLOT   LABEL", "RSA1   backup", "ECC16"]);
     }
 
     #[test]
@@ -2628,6 +2645,7 @@ mod tests {
         assert_eq!(
             lines,
             [
+                "SLOT   TYPE       LABEL".to_owned(),
                 "ECC2   ed25519    backup".to_owned(),
                 format!("       {key}"),
                 "RSA3   empty".to_owned()
