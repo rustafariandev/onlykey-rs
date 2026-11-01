@@ -9,17 +9,18 @@ use okagent::agent::{self, Agent, Opener, SkOpener};
 use okagent::agent::{client, sk};
 use onlykey_agent::challenge::{
     AskpassConfirm, AskpassPin, ChainPin, ChallengeSink, CommandNotifier, MultiSink, PinPrompt,
-    PinRequest, TtyPin, TtyPrompt,
+    PinRequest, TtyPin, TtyPrompt, ask_terminal,
 };
 use onlykey_agent::device::{OnlyKey, Timeouts};
 use onlykey_agent::fido::credman;
 use onlykey_agent::fido::ctaphid::CtapHid;
 use onlykey_agent::fido::pin;
 use onlykey_agent::identity::{Curve, EccSlot, Identity, KeyKind, KeySpec, RsaSlot, Slot};
-use onlykey_agent::manage::StoredPublicKey;
-use onlykey_agent::protocol::{DeviceStatus, RawPublicKey};
+use onlykey_agent::manage::{EccKeyType, KeyUsage, StoredPublicKey};
+use onlykey_agent::protocol::{DeviceStatus, RSA_LENGTHS, RawPublicKey};
 use onlykey_agent::ssh_key::HashAlg;
-use onlykey_agent::ssh_key::PublicKey;
+use onlykey_agent::ssh_key::private::{EcdsaKeypair, KeypairData};
+use onlykey_agent::ssh_key::{PrivateKey, PublicKey};
 use onlykey_agent::transport::{
     DeviceEntry, DeviceKind, HidTransport, HidapiTransport, list_devices,
 };
@@ -30,6 +31,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 use tracing_subscriber::EnvFilter;
+use zeroize::Zeroizing;
 
 /// SSH agent backed by an OnlyKey hardware token.
 #[derive(Debug, Parser)]
@@ -124,6 +126,10 @@ pub enum Cmd {
     Devices(DevicesArgs),
     /// List the OnlyKey's RSA and ECC slots: key type, fingerprint and label.
     Slots(SlotsArgs),
+    /// Write an OpenSSH private key (ed25519, nistp256 or RSA) into one of
+    /// the OnlyKey's RSA or ECC slots, for signing. The token must be in
+    /// config mode.
+    Import(ImportArgs),
     /// Print public keys in authorized_keys format.
     Pubkey(PubkeyArgs),
     /// Add the SSH keys stored on FIDO security keys (resident keys) to the
@@ -399,6 +405,29 @@ pub struct SlotsArgs {
 }
 
 #[derive(Debug, Args)]
+pub struct ImportArgs {
+    /// Slot to write the key into: ECC1 to ECC16 for an ed25519 or nistp256
+    /// key, RSA1 to RSA4 for an RSA key. A different key already there is
+    /// replaced only once you agree, or with --yes.
+    #[arg(long, value_name = "SLOT")]
+    pub slot: Slot,
+
+    /// OpenSSH private key file, as ssh-keygen writes it. Its passphrase, if
+    /// it has one, is asked for on the terminal.
+    #[arg(value_name = "FILE")]
+    pub file: PathBuf,
+
+    /// Replace a different key already in the slot without asking.
+    #[arg(short, long)]
+    pub yes: bool,
+
+    /// Also set the slot's label, as the OnlyKey app shows it (at most 16
+    /// bytes).
+    #[arg(long, value_name = "TEXT")]
+    pub label: Option<String>,
+}
+
+#[derive(Debug, Args)]
 pub struct CompletionsArgs {
     /// Shell to generate a completion script for.
     #[arg(value_enum)]
@@ -617,6 +646,7 @@ pub fn main(cli: Cli) -> Result<ExitCode> {
         Cmd::Status => status(&ctx),
         Cmd::Devices(args) => devices(&args),
         Cmd::Slots(args) => slots(&ctx, &args, cli.verbose > 0),
+        Cmd::Import(args) => import(&ctx, &args),
         Cmd::Pubkey(args) => pubkey(&ctx, &args.identities),
         Cmd::LoadResident(args) => load_resident(&ctx, &args),
         Cmd::Serve(args) => serve(&ctx, args),
@@ -675,9 +705,11 @@ impl Cmd {
             | Cmd::Mosh(SshArgs { key, agent, .. })
             | Cmd::SshCopyId(SshCopyIdArgs { key, agent, .. })
             | Cmd::DebugSign(DebugSignArgs { key, agent, .. }) => (key.clone(), agent.clone()),
-            Cmd::Status | Cmd::Devices(_) | Cmd::Slots(_) | Cmd::Completions(_) => {
-                (KeyArgs::default(), AgentArgs::default())
-            }
+            Cmd::Status
+            | Cmd::Devices(_)
+            | Cmd::Slots(_)
+            | Cmd::Import(_)
+            | Cmd::Completions(_) => (KeyArgs::default(), AgentArgs::default()),
         }
     }
 }
@@ -911,20 +943,14 @@ fn slot_lines<T: HidTransport>(
     for slot in wanted {
         let (kind, fingerprint, public_key) = match device.stored_public_key(slot)? {
             None => ("empty".to_owned(), "-".to_owned(), None),
-            Some(StoredPublicKey::Secp256k1(_)) => ("secp256k1".to_owned(), "-".to_owned(), None),
-            Some(StoredPublicKey::Ssh(raw)) => {
-                let kind = match &raw {
-                    RawPublicKey::Ed25519(_) => "ed25519".to_owned(),
-                    RawPublicKey::NistP256(_) => "nistp256".to_owned(),
-                    RawPublicKey::Rsa(modulus) => format!("rsa-{}", modulus.len() * 8),
-                };
-                let key = onlykey_agent::keys::public_key(&raw, "")?;
-                (
+            Some(stored) => match stored_key_kind(&stored)? {
+                (kind, None) => (kind, "-".to_owned(), None),
+                (kind, Some(key)) => (
                     kind,
                     key.fingerprint(HashAlg::Sha256).to_string(),
                     Some(key.to_openssh()?),
-                )
-            }
+                ),
+            },
         };
         rows.push((
             slot.to_string(),
@@ -961,6 +987,244 @@ fn slot_lines<T: HidTransport>(
             std::iter::once(line.trim_end().to_owned()).chain(key_line)
         })
         .collect())
+}
+
+/// A stored key's type as `slots` shows it (`ed25519`, `nistp256`,
+/// `rsa-2048`, `rsa-4096` or `secp256k1`), and its SSH public key when SSH
+/// has an algorithm for it.
+fn stored_key_kind(key: &StoredPublicKey) -> Result<(String, Option<PublicKey>)> {
+    Ok(match key {
+        StoredPublicKey::Secp256k1(_) => ("secp256k1".to_owned(), None),
+        StoredPublicKey::Ssh(raw) => {
+            let kind = match raw {
+                RawPublicKey::Ed25519(_) => "ed25519".to_owned(),
+                RawPublicKey::NistP256(_) => "nistp256".to_owned(),
+                RawPublicKey::Rsa(modulus) => format!("rsa-{}", modulus.len() * 8),
+            };
+            (kind, Some(onlykey_agent::keys::public_key(raw, "")?))
+        }
+    })
+}
+
+/// Write the private key in `args.file` into `args.slot`.
+fn import(ctx: &Context_, args: &ImportArgs) -> Result<ExitCode> {
+    if let Some(label) = &args.label {
+        check_key_label(label)?;
+    }
+    let key = read_private_key(&args.file)?;
+    let secret = slot_secret(&key, args.slot)?;
+    let mut device = OnlyKey::open_with_timeouts(ctx.timeouts)?;
+    eprintln!(
+        "okagent: checking what {} holds; the OnlyKey flashes red if it is empty",
+        args.slot
+    );
+    let slot = args.slot;
+    let replace = |existing: &str| -> Result<bool> {
+        if args.yes {
+            return Ok(true);
+        }
+        let question = format!("{slot} already holds a key ({existing}). Replace it? [y/N]");
+        let Some(answer) = ask_terminal(&question, false) else {
+            bail!(
+                "{slot} already holds a key ({existing}); pass --yes to replace it without asking"
+            );
+        };
+        Ok(matches!(answer.trim(), "y" | "Y" | "yes" | "Yes" | "YES"))
+    };
+    let message = import_key(
+        &mut device,
+        slot,
+        &key,
+        &secret,
+        args.label.as_deref(),
+        replace,
+    )?;
+    println!("{message}");
+    Ok(ExitCode::SUCCESS)
+}
+
+/// Refuse a label the OnlyKey would not store, before anything is written.
+fn check_key_label(label: &str) -> Result<()> {
+    if label.len() > onlykey_agent::manage::MAX_LABEL_LEN {
+        bail!(
+            "the label is {} bytes; the OnlyKey takes at most {}",
+            label.len(),
+            onlykey_agent::manage::MAX_LABEL_LEN
+        );
+    }
+    if label.contains('\0') {
+        bail!("the label cannot hold a zero byte");
+    }
+    Ok(())
+}
+
+/// An OpenSSH private key file, decrypted with a passphrase asked for on the
+/// terminal (three tries) when it has one.
+fn read_private_key(path: &Path) -> Result<PrivateKey> {
+    let shown = path.display();
+    let text = Zeroizing::new(
+        std::fs::read_to_string(path).with_context(|| format!("cannot read {shown}"))?,
+    );
+    let key = PrivateKey::from_openssh(text.as_bytes()).with_context(|| {
+        format!(
+            "{shown} is not an OpenSSH private key (one starting \
+             \"-----BEGIN OPENSSH PRIVATE KEY-----\"); `ssh-keygen -p -f FILE` \
+             rewrites a PEM or PKCS#8 key in that format"
+        )
+    })?;
+    if !key.is_encrypted() {
+        return Ok(key);
+    }
+    for attempt in 0..3 {
+        if attempt > 0 {
+            eprintln!("okagent: wrong passphrase");
+        }
+        let prompt = format!("Enter passphrase for {shown}:");
+        let passphrase = ask_terminal(&prompt, true).filter(|p| !p.is_empty());
+        let Some(passphrase) = passphrase else {
+            bail!("{shown} is encrypted, and no passphrase was entered");
+        };
+        match key.decrypt(passphrase.as_bytes()) {
+            Ok(key) => return Ok(key),
+            Err(onlykey_agent::ssh_key::Error::Crypto) => {}
+            Err(e) => return Err(anyhow!(e).context(format!("cannot decrypt {shown}"))),
+        }
+    }
+    bail!("wrong passphrase for {shown}")
+}
+
+/// What `import` writes into a slot.
+#[derive(Debug, PartialEq, Eq)]
+enum SlotSecret {
+    /// An Ed25519 seed or a P-256 scalar.
+    Ecc(EccKeyType, Zeroizing<[u8; 32]>),
+    /// The primes `p || q`, each padded to half the modulus length.
+    Rsa(Zeroizing<Vec<u8>>),
+}
+
+/// The private key material the OnlyKey stores for `key`, or why `slot`
+/// cannot hold it.
+fn slot_secret(key: &PrivateKey, slot: Slot) -> Result<SlotSecret> {
+    let algorithm = key.algorithm();
+    let wrong_slot = |wants: &str| {
+        let kind = if matches!(slot, Slot::Rsa(_)) {
+            "RSA"
+        } else {
+            "ECC"
+        };
+        anyhow!("{slot} is an {kind} slot; put this {algorithm} key in one of {wants}")
+    };
+    match key.key_data() {
+        KeypairData::Ed25519(pair) => {
+            let Slot::Ecc(_) = slot else {
+                return Err(wrong_slot("ECC1 to ECC16"));
+            };
+            let seed = Zeroizing::new(pair.private.to_bytes());
+            Ok(SlotSecret::Ecc(EccKeyType::Ed25519, seed))
+        }
+        KeypairData::Ecdsa(EcdsaKeypair::NistP256 { private, .. }) => {
+            let Slot::Ecc(_) = slot else {
+                return Err(wrong_slot("ECC1 to ECC16"));
+            };
+            let mut scalar = Zeroizing::new([0u8; 32]);
+            scalar.copy_from_slice(private.as_slice());
+            Ok(SlotSecret::Ecc(EccKeyType::NistP256, scalar))
+        }
+        KeypairData::Rsa(pair) => {
+            let Slot::Rsa(_) = slot else {
+                return Err(wrong_slot("RSA1 to RSA4"));
+            };
+            let modulus = pair.public.n.as_positive_bytes().unwrap_or_default();
+            if !RSA_LENGTHS.contains(&modulus.len()) {
+                bail!(
+                    "this is a {}-bit RSA key; the OnlyKey takes RSA-2048 and RSA-4096 keys",
+                    pair.public.n.as_positive_bytes().map_or(0, |n| n.len() * 8)
+                );
+            }
+            if pair.public.e.as_positive_bytes() != Some(&[1, 0, 1][..]) {
+                bail!(
+                    "the OnlyKey takes RSA keys whose public exponent is 65537; this one's is not"
+                );
+            }
+            let half = modulus.len() / 2;
+            let mut primes = Zeroizing::new(vec![0u8; modulus.len()]);
+            for (i, prime) in [&pair.private.p, &pair.private.q].into_iter().enumerate() {
+                let bytes = prime.as_positive_bytes().unwrap_or_default();
+                if bytes.is_empty() || bytes.len() > half {
+                    bail!("this RSA key's primes are not each half the length of its modulus");
+                }
+                let end = (i + 1) * half;
+                primes[end - bytes.len()..end].copy_from_slice(bytes);
+            }
+            Ok(SlotSecret::Rsa(primes))
+        }
+        _ => bail!(
+            "the OnlyKey cannot hold {algorithm} keys; it takes ed25519, nistp256 and RSA keys"
+        ),
+    }
+}
+
+/// Write `secret`, the private half of `key`, into `slot`, then read the
+/// slot's public key back to check it is `key`'s. A different key already
+/// in the slot is replaced only when `replace`, given that key's type and
+/// fingerprint, says so; the same key is left as it is. With `label`, the
+/// slot's label is set too. Returns what was done, to show the user.
+fn import_key<T: HidTransport>(
+    device: &mut OnlyKey<T>,
+    slot: Slot,
+    key: &PrivateKey,
+    secret: &SlotSecret,
+    label: Option<&str>,
+    replace: impl FnOnce(&str) -> Result<bool>,
+) -> Result<String> {
+    let wanted = key.public_key().key_data();
+    let fingerprint = key.public_key().fingerprint(HashAlg::Sha256);
+    let holds_key = |stored: &StoredPublicKey| -> Result<bool> {
+        Ok(stored_key_kind(stored)?
+            .1
+            .is_some_and(|public| public.key_data() == wanted))
+    };
+    let mut message = match device.stored_public_key(slot)? {
+        Some(stored) if holds_key(&stored)? => {
+            format!("{slot} already holds {} key {fingerprint}", key.algorithm())
+        }
+        existing => {
+            if let Some(stored) = existing {
+                let (kind, public) = stored_key_kind(&stored)?;
+                let existing = match public {
+                    Some(public) => {
+                        format!("{kind} {}", public.fingerprint(HashAlg::Sha256))
+                    }
+                    None => kind,
+                };
+                if !replace(&existing)? {
+                    bail!("left {slot} as it was");
+                }
+            }
+            match (slot, secret) {
+                (Slot::Ecc(ecc), SlotSecret::Ecc(kind, seed)) => {
+                    device.set_ecc_key(ecc, *kind, KeyUsage::SIGN, seed)?
+                }
+                (Slot::Rsa(rsa), SlotSecret::Rsa(primes)) => {
+                    device.set_rsa_key(rsa, KeyUsage::SIGN, primes)?
+                }
+                _ => bail!("{slot} cannot hold this key"),
+            };
+            match device.stored_public_key(slot)? {
+                Some(stored) if holds_key(&stored)? => {}
+                _ => bail!(
+                    "the OnlyKey accepted the key, but {slot} does not give back its public key; \
+                     check it with `okagent slots -f {slot}`"
+                ),
+            }
+            format!("Imported {} key {fingerprint} into {slot}", key.algorithm())
+        }
+    };
+    if let Some(label) = label {
+        device.set_key_label(slot, label)?;
+        message.push_str(&format!(", labelled {label:?}"));
+    }
+    Ok(message)
 }
 
 fn pubkey(ctx: &Context_, args: &IdentityArgs) -> Result<ExitCode> {
@@ -2651,5 +2915,214 @@ mod tests {
                 "RSA3   empty".to_owned()
             ]
         );
+    }
+
+    mod import {
+        use super::*;
+        use onlykey_agent::protocol::{Opcode, Report, encode_report, getpubkey_report};
+        use onlykey_agent::ssh_key::{Algorithm, EcdsaCurve};
+        use onlykey_agent::transport::fake::{ScriptedTransport, Step};
+        use rand_core::OsRng;
+
+        fn text(s: &str) -> Report {
+            let mut r = [0u8; 64];
+            r[..s.len()].copy_from_slice(s.as_bytes());
+            r
+        }
+
+        fn device(steps: Vec<Step>) -> OnlyKey<ScriptedTransport> {
+            let timeouts = Timeouts {
+                connect: Duration::from_millis(10),
+                connect_retry: Duration::from_millis(1),
+                poll: Duration::from_millis(1),
+                status: Duration::from_millis(50),
+                pubkey: Duration::from_millis(50),
+                sign: Duration::from_millis(50),
+                gap: Duration::from_millis(20),
+            };
+            let status = DeviceStatus::Unlocked {
+                version: "v3.0.4-prodc".into(),
+            };
+            OnlyKey::from_parts(ScriptedTransport::new(steps), status, timeouts)
+        }
+
+        fn ed25519() -> PrivateKey {
+            PrivateKey::random(&mut OsRng, Algorithm::Ed25519).unwrap()
+        }
+
+        /// The getpubkey reply for an ed25519 key: the key, then zeros.
+        fn ed25519_reply(key: &PrivateKey) -> Report {
+            let mut r = [0u8; 64];
+            r[..32].copy_from_slice(&key.public_key().key_data().ed25519().unwrap().0);
+            r
+        }
+
+        fn ecc3() -> Slot {
+            "ECC3".parse().unwrap()
+        }
+
+        #[test]
+        fn ecc_keys_become_seeds_and_scalars() {
+            let key = ed25519();
+            let KeypairData::Ed25519(pair) = key.key_data() else {
+                unreachable!()
+            };
+            assert_eq!(
+                slot_secret(&key, ecc3()).unwrap(),
+                SlotSecret::Ecc(EccKeyType::Ed25519, Zeroizing::new(pair.private.to_bytes()))
+            );
+            let algorithm = Algorithm::Ecdsa {
+                curve: EcdsaCurve::NistP256,
+            };
+            let key = PrivateKey::random(&mut OsRng, algorithm).unwrap();
+            let KeypairData::Ecdsa(EcdsaKeypair::NistP256 { private, .. }) = key.key_data() else {
+                unreachable!()
+            };
+            let SlotSecret::Ecc(EccKeyType::NistP256, scalar) = slot_secret(&key, ecc3()).unwrap()
+            else {
+                panic!("expected a P-256 scalar");
+            };
+            assert_eq!(&scalar[..], private.as_slice());
+        }
+
+        #[test]
+        fn keys_are_refused_for_the_wrong_kind_of_slot() {
+            let err = slot_secret(&ed25519(), "RSA1".parse().unwrap()).unwrap_err();
+            assert!(err.to_string().contains("ECC1 to ECC16"), "{err}");
+            let algorithm = Algorithm::Ecdsa {
+                curve: EcdsaCurve::NistP384,
+            };
+            let p384 = PrivateKey::random(&mut OsRng, algorithm).unwrap();
+            let err = slot_secret(&p384, ecc3()).unwrap_err();
+            assert!(
+                err.to_string()
+                    .contains("cannot hold ecdsa-sha2-nistp384 keys"),
+                "{err}"
+            );
+        }
+
+        #[test]
+        fn rsa_keys_become_their_primes() {
+            let pair =
+                onlykey_agent::ssh_key::private::RsaKeypair::random(&mut OsRng, 2048).unwrap();
+            let key = PrivateKey::new(KeypairData::Rsa(pair.clone()), "").unwrap();
+            let err = slot_secret(&key, ecc3()).unwrap_err();
+            assert!(err.to_string().contains("RSA1 to RSA4"), "{err}");
+            let SlotSecret::Rsa(primes) = slot_secret(&key, "RSA2".parse().unwrap()).unwrap()
+            else {
+                panic!("expected RSA primes");
+            };
+            assert_eq!(primes.len(), 256);
+            let pad = |m: &onlykey_agent::ssh_key::Mpint| {
+                let bytes = m.as_positive_bytes().unwrap();
+                let mut out = vec![0u8; 128 - bytes.len()];
+                out.extend_from_slice(bytes);
+                out
+            };
+            assert_eq!(primes[..128], pad(&pair.private.p)[..]);
+            assert_eq!(primes[128..], pad(&pair.private.q)[..]);
+        }
+
+        #[test]
+        fn an_empty_slot_is_written_checked_and_labelled() {
+            let key = ed25519();
+            let secret = slot_secret(&key, ecc3()).unwrap();
+            let SlotSecret::Ecc(_, seed) = &secret else {
+                unreachable!()
+            };
+            let ok = |s: &str| Step::Reply(text(s));
+            let mut ok_device = device(vec![
+                Step::ExpectWrite(getpubkey_report(103, 0, &[0; 32])),
+                ok("Error no ECC Private Key set in this slot"),
+                Step::ExpectWrite(
+                    encode_report(Opcode::SetPriv, Some(103), Some(0x41), &seed[..]).unwrap(),
+                ),
+                ok("Successfully set ECC Key"),
+                Step::ExpectWrite(getpubkey_report(103, 0, &[0; 32])),
+                Step::Reply(ed25519_reply(&key)),
+                Step::ExpectWrite(
+                    encode_report(Opcode::SetSlot, Some(31), Some(1), b"deploy").unwrap(),
+                ),
+                ok("Successfully set Label"),
+            ]);
+            let message = import_key(
+                &mut ok_device,
+                ecc3(),
+                &key,
+                &secret,
+                Some("deploy"),
+                |_| panic!("an empty slot needs no confirmation"),
+            )
+            .unwrap();
+            ok_device.into_transport().assert_done();
+            let fingerprint = key.public_key().fingerprint(HashAlg::Sha256);
+            assert_eq!(
+                message,
+                format!("Imported ssh-ed25519 key {fingerprint} into ECC3, labelled \"deploy\"")
+            );
+        }
+
+        #[test]
+        fn the_same_key_is_not_written_again() {
+            let key = ed25519();
+            let secret = slot_secret(&key, ecc3()).unwrap();
+            let mut ok = device(vec![
+                Step::ExpectWrite(getpubkey_report(103, 0, &[0; 32])),
+                Step::Reply(ed25519_reply(&key)),
+            ]);
+            let message = import_key(&mut ok, ecc3(), &key, &secret, None, |_| {
+                panic!("the same key needs no confirmation")
+            })
+            .unwrap();
+            ok.into_transport().assert_done();
+            assert!(message.starts_with("ECC3 already holds"), "{message}");
+        }
+
+        #[test]
+        fn a_different_key_is_kept_unless_replacing_is_agreed() {
+            let key = ed25519();
+            let other = ed25519();
+            let secret = slot_secret(&key, ecc3()).unwrap();
+            let mut ok = device(vec![
+                Step::ExpectWrite(getpubkey_report(103, 0, &[0; 32])),
+                Step::Reply(ed25519_reply(&other)),
+            ]);
+            let mut asked = None;
+            let err = import_key(&mut ok, ecc3(), &key, &secret, None, |existing| {
+                asked = Some(existing.to_owned());
+                Ok(false)
+            })
+            .unwrap_err();
+            ok.into_transport().assert_done();
+            assert_eq!(err.to_string(), "left ECC3 as it was");
+            let fingerprint = other.public_key().fingerprint(HashAlg::Sha256);
+            assert_eq!(asked.unwrap(), format!("ed25519 {fingerprint}"));
+        }
+
+        #[test]
+        fn a_key_file_is_read_and_its_slot_is_required() {
+            let dir = tempfile::tempdir().unwrap();
+            let path = dir.path().join("id_ed25519");
+            let key = ed25519();
+            std::fs::write(&path, key.to_openssh(Default::default()).unwrap()).unwrap();
+            assert_eq!(read_private_key(&path).unwrap(), key);
+            let pubkey = dir.path().join("id_ed25519.pub");
+            std::fs::write(&pubkey, key.public_key().to_openssh().unwrap()).unwrap();
+            let err = read_private_key(&pubkey).unwrap_err();
+            assert!(
+                err.to_string().contains("not an OpenSSH private key"),
+                "{err}"
+            );
+
+            let cli =
+                Cli::try_parse_from(["okagent", "import", "--slot", "ECC3", "-y", "key"]).unwrap();
+            let Cmd::Import(args) = cli.command else {
+                panic!("expected import");
+            };
+            assert_eq!(args.slot, ecc3());
+            assert!(args.yes);
+            assert!(Cli::try_parse_from(["okagent", "import", "key"]).is_err());
+            assert!(Cli::try_parse_from(["okagent", "import", "--slot", "HMAC1", "key"]).is_err());
+        }
     }
 }

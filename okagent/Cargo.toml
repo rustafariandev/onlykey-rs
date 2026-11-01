@@ -23,7 +23,7 @@ dsa = ["ssh-agent-kit/dsa"]
 onlykey-agent = { path = "..", version = "2.1.0", features = ["serde"] }
 # The agent protocol and server; this crate adds the OnlyKey and FIDO backends.
 ssh-agent-kit = "1.2.0"
-ssh-key = { version = "0.6.7", features = ["ed25519", "p256", "rsa"] }
+ssh-key = { version = "0.6.7", features = ["ed25519", "p256", "rsa", "encryption"] }
 ssh-encoding = "0.2"
 sha2 = "0.10"
 zeroize = "1"

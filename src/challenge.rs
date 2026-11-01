@@ -246,6 +246,25 @@ impl PinPrompt for TtyPin {
     }
 }
 
+/// Ask `prompt` on the controlling terminal and read one line, without its
+/// line ending; with `secret` the answer is not echoed. `None` when there
+/// is no terminal, or input ends (Ctrl-D) before a line is typed.
+pub fn ask_terminal(prompt: &str, secret: bool) -> Option<Zeroizing<String>> {
+    let tty = tty::foreground()?;
+    // Puts the terminal back however the read ends.
+    let _echo_off = if secret {
+        Some(tty.echo_off()?)
+    } else {
+        tty.discard_input();
+        None
+    };
+    tty.write_str(&format!("{} ", printable(prompt))).ok()?;
+    let line = tty.read_secret_line().ok()??;
+    let mut answer = Zeroizing::new(String::with_capacity(line.len()));
+    answer.push_str(line.trim_end_matches(['\n', '\r']));
+    Some(answer)
+}
+
 /// The longest line [`read_secret_line`] takes; CTAP2 PINs are at most 63
 /// bytes.
 const MAX_SECRET_LINE: usize = 256;
