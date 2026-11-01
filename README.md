@@ -71,7 +71,7 @@ from the checkout, or copy it to `~/.local/share/man/man1/` to get
 | --- | --- |
 | `okagent status` | Firmware version and lock state of the attached token. |
 | `okagent devices` | Attached OnlyKeys and FIDO security keys, with the paths `--fido-device` takes. |
-| `okagent slots [SLOT...]` | The token's RSA1-4 and ECC1-16 slots (or only the named ones, e.g. `RSA1 ECC3`): key type (or `empty`), SHA256 fingerprint and label. |
+| `okagent slots [-f] [-v] [SLOT...]` | The labels of the token's RSA1-4 and ECC1-16 slots (or only the named ones, e.g. `RSA1 ECC3`). `-f` adds the key type (or `empty`) and SHA256 fingerprint, `-v` the key type and public key; with either, the token flashes red for each empty slot. |
 | `okagent load-resident` | Add the resident SSH keys on FIDO security keys to the agent, keeping verify-required (unlike `ssh-add -K`). |
 | `okagent pubkey ID...` | Public keys in `authorized_keys` format. |
 | `okagent run ID... -- CMD` | Run a command with a temporary agent in `SSH_AUTH_SOCK` (and `SSH_AGENT_PID`). |

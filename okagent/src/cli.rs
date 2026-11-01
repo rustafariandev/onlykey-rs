@@ -387,9 +387,15 @@ pub struct DevicesArgs {
 #[derive(Debug, Args)]
 pub struct SlotsArgs {
     /// Slots to list (`RSA1` to `RSA4`, `ECC1` to `ECC16`); all of them when
-    /// none is given. The token blinks for each empty slot it is asked about.
+    /// none is given. Without -f or -v only the labels are read. With either,
+    /// each slot is asked for its key, showing the key type, and the token
+    /// flashes red for each empty one. Pass -v to also print the public keys.
     #[arg(value_name = "SLOT")]
     pub slots: Vec<Slot>,
+
+    /// Show each key's SHA256 fingerprint.
+    #[arg(short, long)]
+    pub fingerprint: bool,
 }
 
 #[derive(Debug, Args)]
@@ -610,7 +616,7 @@ pub fn main(cli: Cli) -> Result<ExitCode> {
     match cli.command {
         Cmd::Status => status(&ctx),
         Cmd::Devices(args) => devices(&args),
-        Cmd::Slots(args) => slots(&ctx, &args.slots),
+        Cmd::Slots(args) => slots(&ctx, &args, cli.verbose > 0),
         Cmd::Pubkey(args) => pubkey(&ctx, &args.identities),
         Cmd::LoadResident(args) => load_resident(&ctx, &args),
         Cmd::Serve(args) => serve(&ctx, args),
@@ -813,9 +819,18 @@ fn format_entry(entry: &DeviceEntry, width: usize) -> String {
 
 /// One `slots` line per requested slot, or per RSA and ECC slot (RSA1 first,
 /// as in the OnlyKey app) when none is named.
-fn slots(ctx: &Context_, requested: &[Slot]) -> Result<ExitCode> {
+/// `--fingerprint` adds each key's SHA256 fingerprint and `public_keys` (the
+/// global `-v`) the public key itself.
+fn slots(ctx: &Context_, args: &SlotsArgs, public_keys: bool) -> Result<ExitCode> {
     let mut device = OnlyKey::open_with_timeouts(ctx.timeouts)?;
-    let text: String = slot_lines(&mut device, requested)?
+    let view = SlotView {
+        fingerprint: args.fingerprint,
+        public_key: public_keys,
+    };
+    if view.reads_keys() {
+        eprintln!("okagent: the OnlyKey flashes red once for each empty slot it is asked about");
+    }
+    let text: String = slot_lines(&mut device, &args.slots, view)?
         .iter()
         .map(|line| format!("{line}\n"))
         .collect();
@@ -826,12 +841,36 @@ fn slots(ctx: &Context_, requested: &[Slot]) -> Result<ExitCode> {
     }
 }
 
+/// What `slots` shows besides each slot's name and label.
+#[derive(Debug, Clone, Copy, Default)]
+struct SlotView {
+    /// A SHA256 fingerprint column (`-f`).
+    fingerprint: bool,
+    /// The public key in authorized_keys form, indented on the next line (`-v`).
+    public_key: bool,
+}
+
+impl SlotView {
+    /// Whether the slots are asked for their keys. Only the key says whether
+    /// a slot holds one and of which type, so without `-f` or `-v` only the
+    /// labels are read and the token does not blink.
+    fn reads_keys(self) -> bool {
+        self.fingerprint || self.public_key
+    }
+}
+
 /// The requested stored-key slots, or all of them when none is requested,
-/// each once in the order first named: name, key type (`empty` when it holds
-/// none), SHA256 fingerprint (`-` when there is no SSH key) and label, in
-/// aligned columns. Only the listed slots are asked for their key, so only
-/// those can make the token blink.
-fn slot_lines<T: HidTransport>(device: &mut OnlyKey<T>, requested: &[Slot]) -> Result<Vec<String>> {
+/// each once in the order first named: name and label. When `view` reads the
+/// keys, also the key type (`empty` when it holds none) and, if asked for,
+/// the SHA256 fingerprint (`-` when there is no SSH key), in aligned columns;
+/// with `view.public_key` a slot holding an SSH key is followed by its public
+/// key on a line of its own. Only the listed slots are asked for their key,
+/// so only those can make the token blink.
+fn slot_lines<T: HidTransport>(
+    device: &mut OnlyKey<T>,
+    requested: &[Slot],
+    view: SlotView,
+) -> Result<Vec<String>> {
     let mut wanted: Vec<Slot> = Vec::new();
     if requested.is_empty() {
         wanted.extend(
@@ -850,11 +889,28 @@ fn slot_lines<T: HidTransport>(device: &mut OnlyKey<T>, requested: &[Slot]) -> R
         }
     }
     let labels = device.key_labels()?;
+    let label_of = |slot: Slot| {
+        labels
+            .iter()
+            .find(|l| l.slot == slot)
+            .and_then(|l| l.label.clone())
+            .unwrap_or_default()
+    };
+    if !view.reads_keys() {
+        return Ok(wanted
+            .into_iter()
+            .map(|slot| {
+                format!("{:<5}  {}", slot.to_string(), label_of(slot))
+                    .trim_end()
+                    .to_owned()
+            })
+            .collect());
+    }
     let mut rows = Vec::new();
     for slot in wanted {
-        let (kind, fingerprint) = match device.stored_public_key(slot)? {
-            None => ("empty".to_owned(), "-".to_owned()),
-            Some(StoredPublicKey::Secp256k1(_)) => ("secp256k1".to_owned(), "-".to_owned()),
+        let (kind, fingerprint, public_key) = match device.stored_public_key(slot)? {
+            None => ("empty".to_owned(), "-".to_owned(), None),
+            Some(StoredPublicKey::Secp256k1(_)) => ("secp256k1".to_owned(), "-".to_owned(), None),
             Some(StoredPublicKey::Ssh(raw)) => {
                 let kind = match &raw {
                     RawPublicKey::Ed25519(_) => "ed25519".to_owned(),
@@ -862,23 +918,34 @@ fn slot_lines<T: HidTransport>(device: &mut OnlyKey<T>, requested: &[Slot]) -> R
                     RawPublicKey::Rsa(modulus) => format!("rsa-{}", modulus.len() * 8),
                 };
                 let key = onlykey_agent::keys::public_key(&raw, "")?;
-                (kind, key.fingerprint(HashAlg::Sha256).to_string())
+                (
+                    kind,
+                    key.fingerprint(HashAlg::Sha256).to_string(),
+                    Some(key.to_openssh()?),
+                )
             }
         };
-        let label = labels
-            .iter()
-            .find(|l| l.slot == slot)
-            .and_then(|l| l.label.clone())
-            .unwrap_or_default();
-        rows.push((slot.to_string(), kind, fingerprint, label));
+        rows.push((
+            slot.to_string(),
+            kind,
+            fingerprint,
+            label_of(slot),
+            public_key,
+        ));
     }
     let width = rows.iter().map(|r| r.2.len()).max().unwrap_or(0);
     Ok(rows
         .into_iter()
-        .map(|(slot, kind, fingerprint, label)| {
-            format!("{slot:<5}  {kind:<9}  {fingerprint:<width$}  {label}")
-                .trim_end()
-                .to_owned()
+        .flat_map(|(slot, kind, fingerprint, label, public_key)| {
+            let line = if view.fingerprint {
+                format!("{slot:<5}  {kind:<9}  {fingerprint:<width$}  {label}")
+            } else {
+                format!("{slot:<5}  {kind:<9}  {label}")
+            };
+            let key_line = public_key
+                .filter(|_| view.public_key)
+                .map(|key| format!("       {key}"));
+            std::iter::once(line.trim_end().to_owned()).chain(key_line)
         })
         .collect())
 }
@@ -2445,7 +2512,11 @@ mod tests {
             version: "v3.0.4-prodc".into(),
         };
         let mut device = OnlyKey::from_parts(ScriptedTransport::new(steps), status, timeouts);
-        let lines = slot_lines(&mut device, &[]).unwrap();
+        let view = SlotView {
+            fingerprint: true,
+            public_key: false,
+        };
+        let lines = slot_lines(&mut device, &[], view).unwrap();
         device.into_transport().assert_done();
 
         let fingerprint = |raw: RawPublicKey| {
@@ -2465,6 +2536,43 @@ mod tests {
         assert_eq!(lines[5], format!("ECC2   nistp256   {p}"));
         assert_eq!(lines[6], format!("ECC3   secp256k1  {:<w$}  wallet", "-"));
         assert_eq!(lines[19], "ECC16  empty      -");
+    }
+
+    #[test]
+    fn slots_without_f_or_v_reads_only_labels() {
+        use onlykey_agent::protocol::{Opcode, encode_report};
+        use onlykey_agent::transport::fake::{ScriptedTransport, Step};
+
+        let mut labelled = [0u8; 64];
+        labelled[..8].copy_from_slice(b"\x19|backup");
+        let steps = vec![
+            Step::ExpectWrite(encode_report(Opcode::GetLabels, Some(b'k'), None, &[]).unwrap()),
+            Step::Reply(labelled),
+            Step::Timeout,
+        ];
+        let timeouts = Timeouts {
+            connect: Duration::from_millis(10),
+            connect_retry: Duration::from_millis(1),
+            poll: Duration::from_millis(1),
+            status: Duration::from_millis(50),
+            pubkey: Duration::from_millis(50),
+            sign: Duration::from_millis(50),
+            gap: Duration::from_millis(20),
+        };
+        let status = DeviceStatus::Unlocked {
+            version: "v3.0.4-prodc".into(),
+        };
+        let mut device = OnlyKey::from_parts(ScriptedTransport::new(steps), status, timeouts);
+        let slot = |s: &str| s.parse::<Slot>().unwrap();
+        let lines = slot_lines(
+            &mut device,
+            &[slot("RSA1"), slot("ECC16")],
+            SlotView::default(),
+        )
+        .unwrap();
+        // No public key was asked for, so nothing else was sent.
+        device.into_transport().assert_done();
+        assert_eq!(lines, ["RSA1   backup", "ECC16"]);
     }
 
     #[test]
@@ -2504,18 +2612,25 @@ mod tests {
         };
         let mut device = OnlyKey::from_parts(ScriptedTransport::new(steps), status, timeouts);
         let slot = |s: &str| s.parse::<Slot>().unwrap();
-        let lines = slot_lines(&mut device, &[slot("ECC2"), slot("rsa3"), slot("2")]).unwrap();
+        // -v without -f: the public key under its slot, and no fingerprint.
+        let view = SlotView {
+            fingerprint: false,
+            public_key: true,
+        };
+        let lines =
+            slot_lines(&mut device, &[slot("ECC2"), slot("rsa3"), slot("2")], view).unwrap();
         device.into_transport().assert_done();
-
-        let ed = onlykey_agent::keys::public_key(&RawPublicKey::Ed25519([0x42; 32]), "")
+        let key = onlykey_agent::keys::public_key(&RawPublicKey::Ed25519([0x42; 32]), "")
             .unwrap()
-            .fingerprint(HashAlg::Sha256)
-            .to_string();
+            .to_openssh()
+            .unwrap();
+        assert!(key.starts_with("ssh-ed25519 AAAA"));
         assert_eq!(
             lines,
             [
-                format!("ECC2   ed25519    {ed}  backup"),
-                "RSA3   empty      -".to_owned()
+                "ECC2   ed25519    backup".to_owned(),
+                format!("       {key}"),
+                "RSA3   empty".to_owned()
             ]
         );
     }

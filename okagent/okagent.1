@@ -15,6 +15,8 @@ okagent \- SSH agent backed by an OnlyKey hardware token
 .SY okagent
 .RI [ options ]
 .B slots
+.RB [ \-f ]
+.RB [ \-v ]
 .RI [ slot .\|.\|.]
 .YS
 .SY okagent
@@ -378,7 +380,7 @@ The path is what
 .B \-\-fido\-device
 expects.
 .TP
-.BI slots " " [ slot \fR.\|.\|.]
+.BI "slots \fR[\fB\-f\fR] [\fB\-v\fR] " [ slot \fR.\|.\|.]
 List the stored-key slots of the attached OnlyKey, one per line: the named
 slots
 .RB ( RSA1
@@ -389,7 +391,16 @@ to
 .BR ECC16 ,
 or a bare number for an ECC slot) in the order given, or RSA1 to RSA4 and then
 ECC1 to ECC16 when none is named.
-Each line has the slot, the key type
+.B slots
+alone prints each slot and the label the OnlyKey app gave it, and reads
+nothing but the labels.
+Whether a slot holds a key, and of which type, is known only by asking the
+slot for its public key, which
+.B \-f
+and
+.B \-v
+do.
+Each line then also has the key type
 .RB ( ed25519 ,
 .BR nistp256 ,
 .BR secp256k1 ,
@@ -397,18 +408,33 @@ Each line has the slot, the key type
 .BR rsa\-4096 ,
 or
 .B empty
-when the slot holds no key), the SHA256 fingerprint of its public key
+when the slot holds no key), between the slot and the label.
+With
+.B \-f
+.RB ( \-\-fingerprint )
+each line also has the SHA256 fingerprint of the slot's public key, after
+the key type
 .RB ( \-
-for an empty slot or a secp256k1 key, which SSH cannot use), and the label the
-OnlyKey app gave the slot.
+for an empty slot or a secp256k1 key, which SSH cannot use).
 The fingerprint is the one
 .B ssh\-keygen \-l
 prints for the key okagent serves from that slot with
 .BR \-\-slot .
+With
+.B \-v
+each slot holding an SSH key is followed by an indented line with its public
+key in
+.I authorized_keys
+form.
 The token must be unlocked.
-It blinks once for each empty slot, as it does whenever an empty slot is
-asked for its key, and the firmware offers no other way to tell an empty slot
-from a full one; naming the slots of interest avoids asking the rest.
+With
+.B \-f
+or
+.B \-v
+it flashes red once for each empty slot, as it does whenever an empty slot is
+asked for its key, and okagent says so on standard error before asking; the
+firmware offers no other way to tell an empty slot from a full one, so naming
+the slots of interest avoids asking the rest.
 .TP
 .BI pubkey " " [ identity \fR.\|.\|.]
 Print the public key of each identity, one per line, in
