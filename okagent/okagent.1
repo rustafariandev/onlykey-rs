@@ -15,6 +15,7 @@ okagent \- SSH agent backed by an OnlyKey hardware token
 .SY okagent
 .RI [ options ]
 .B slots
+.RI [ slot .\|.\|.]
 .YS
 .SY okagent
 .RI [ options ]
@@ -377,9 +378,18 @@ The path is what
 .B \-\-fido\-device
 expects.
 .TP
-.B slots
-List the stored-key slots of the attached OnlyKey, RSA1 to RSA4 and then ECC1
-to ECC16, one per line: the slot, the key type
+.BI slots " " [ slot \fR.\|.\|.]
+List the stored-key slots of the attached OnlyKey, one per line: the named
+slots
+.RB ( RSA1
+to
+.BR RSA4 ,
+.B ECC1
+to
+.BR ECC16 ,
+or a bare number for an ECC slot) in the order given, or RSA1 to RSA4 and then
+ECC1 to ECC16 when none is named.
+Each line has the slot, the key type
 .RB ( ed25519 ,
 .BR nistp256 ,
 .BR secp256k1 ,
@@ -397,7 +407,8 @@ prints for the key okagent serves from that slot with
 .BR \-\-slot .
 The token must be unlocked.
 It blinks once for each empty slot, as it does whenever an empty slot is
-asked for its key.
+asked for its key, and the firmware offers no other way to tell an empty slot
+from a full one; naming the slots of interest avoids asking the rest.
 .TP
 .BI pubkey " " [ identity \fR.\|.\|.]
 Print the public key of each identity, one per line, in

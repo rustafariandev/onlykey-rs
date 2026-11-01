@@ -123,7 +123,7 @@ pub enum Cmd {
     /// List attached OnlyKeys and FIDO security keys.
     Devices(DevicesArgs),
     /// List the OnlyKey's RSA and ECC slots: key type, fingerprint and label.
-    Slots,
+    Slots(SlotsArgs),
     /// Print public keys in authorized_keys format.
     Pubkey(PubkeyArgs),
     /// Add the SSH keys stored on FIDO security keys (resident keys) to the
@@ -385,6 +385,14 @@ pub struct DevicesArgs {
 }
 
 #[derive(Debug, Args)]
+pub struct SlotsArgs {
+    /// Slots to list (`RSA1` to `RSA4`, `ECC1` to `ECC16`); all of them when
+    /// none is given. The token blinks for each empty slot it is asked about.
+    #[arg(value_name = "SLOT")]
+    pub slots: Vec<Slot>,
+}
+
+#[derive(Debug, Args)]
 pub struct CompletionsArgs {
     /// Shell to generate a completion script for.
     #[arg(value_enum)]
@@ -602,7 +610,7 @@ pub fn main(cli: Cli) -> Result<ExitCode> {
     match cli.command {
         Cmd::Status => status(&ctx),
         Cmd::Devices(args) => devices(&args),
-        Cmd::Slots => slots(&ctx),
+        Cmd::Slots(args) => slots(&ctx, &args.slots),
         Cmd::Pubkey(args) => pubkey(&ctx, &args.identities),
         Cmd::LoadResident(args) => load_resident(&ctx, &args),
         Cmd::Serve(args) => serve(&ctx, args),
@@ -661,7 +669,7 @@ impl Cmd {
             | Cmd::Mosh(SshArgs { key, agent, .. })
             | Cmd::SshCopyId(SshCopyIdArgs { key, agent, .. })
             | Cmd::DebugSign(DebugSignArgs { key, agent, .. }) => (key.clone(), agent.clone()),
-            Cmd::Status | Cmd::Devices(_) | Cmd::Slots | Cmd::Completions(_) => {
+            Cmd::Status | Cmd::Devices(_) | Cmd::Slots(_) | Cmd::Completions(_) => {
                 (KeyArgs::default(), AgentArgs::default())
             }
         }
@@ -803,10 +811,11 @@ fn format_entry(entry: &DeviceEntry, width: usize) -> String {
     line
 }
 
-/// One `slots` line per RSA and ECC slot, RSA1 first as in the OnlyKey app.
-fn slots(ctx: &Context_) -> Result<ExitCode> {
+/// One `slots` line per requested slot, or per RSA and ECC slot (RSA1 first,
+/// as in the OnlyKey app) when none is named.
+fn slots(ctx: &Context_, requested: &[Slot]) -> Result<ExitCode> {
     let mut device = OnlyKey::open_with_timeouts(ctx.timeouts)?;
-    let text: String = slot_lines(&mut device)?
+    let text: String = slot_lines(&mut device, requested)?
         .iter()
         .map(|line| format!("{line}\n"))
         .collect();
@@ -817,15 +826,32 @@ fn slots(ctx: &Context_) -> Result<ExitCode> {
     }
 }
 
-/// Every stored-key slot: name, key type (`empty` when it holds none), SHA256
-/// fingerprint (`-` when there is no SSH key) and label, in aligned columns.
-fn slot_lines<T: HidTransport>(device: &mut OnlyKey<T>) -> Result<Vec<String>> {
+/// The requested stored-key slots, or all of them when none is requested,
+/// each once in the order first named: name, key type (`empty` when it holds
+/// none), SHA256 fingerprint (`-` when there is no SSH key) and label, in
+/// aligned columns. Only the listed slots are asked for their key, so only
+/// those can make the token blink.
+fn slot_lines<T: HidTransport>(device: &mut OnlyKey<T>, requested: &[Slot]) -> Result<Vec<String>> {
+    let mut wanted: Vec<Slot> = Vec::new();
+    if requested.is_empty() {
+        wanted.extend(
+            (RsaSlot::MIN..=RsaSlot::MAX)
+                .filter_map(|n| RsaSlot::new(n).ok().map(Slot::Rsa))
+                .chain(
+                    (EccSlot::MIN..=EccSlot::MAX)
+                        .filter_map(|n| EccSlot::new(n).ok().map(Slot::Ecc)),
+                ),
+        );
+    } else {
+        for slot in requested {
+            if !wanted.contains(slot) {
+                wanted.push(*slot);
+            }
+        }
+    }
     let labels = device.key_labels()?;
-    let all_slots = (RsaSlot::MIN..=RsaSlot::MAX)
-        .filter_map(|n| RsaSlot::new(n).ok().map(Slot::Rsa))
-        .chain((EccSlot::MIN..=EccSlot::MAX).filter_map(|n| EccSlot::new(n).ok().map(Slot::Ecc)));
     let mut rows = Vec::new();
-    for slot in all_slots {
+    for slot in wanted {
         let (kind, fingerprint) = match device.stored_public_key(slot)? {
             None => ("empty".to_owned(), "-".to_owned()),
             Some(StoredPublicKey::Secp256k1(_)) => ("secp256k1".to_owned(), "-".to_owned()),
@@ -2419,7 +2445,7 @@ mod tests {
             version: "v3.0.4-prodc".into(),
         };
         let mut device = OnlyKey::from_parts(ScriptedTransport::new(steps), status, timeouts);
-        let lines = slot_lines(&mut device).unwrap();
+        let lines = slot_lines(&mut device, &[]).unwrap();
         device.into_transport().assert_done();
 
         let fingerprint = |raw: RawPublicKey| {
@@ -2439,5 +2465,58 @@ mod tests {
         assert_eq!(lines[5], format!("ECC2   nistp256   {p}"));
         assert_eq!(lines[6], format!("ECC3   secp256k1  {:<w$}  wallet", "-"));
         assert_eq!(lines[19], "ECC16  empty      -");
+    }
+
+    #[test]
+    fn slots_asks_only_the_named_slots() {
+        use onlykey_agent::protocol::{Opcode, Report, encode_report, getpubkey_report};
+        use onlykey_agent::transport::fake::{ScriptedTransport, Step};
+
+        let text = |s: &str| -> Report {
+            let mut r = [0u8; 64];
+            r[..s.len()].copy_from_slice(s.as_bytes());
+            r
+        };
+        let mut labelled = [0u8; 64];
+        labelled[..8].copy_from_slice(b"\x1e|backup");
+        let mut ed25519 = [0u8; 64];
+        ed25519[..32].fill(0x42);
+        let steps = vec![
+            Step::ExpectWrite(encode_report(Opcode::GetLabels, Some(b'k'), None, &[]).unwrap()),
+            Step::Reply(labelled),
+            Step::Timeout,
+            Step::ExpectWrite(getpubkey_report(102, 0, &[0; 32])),
+            Step::Reply(ed25519),
+            Step::ExpectWrite(getpubkey_report(3, 0, &[0; 32])),
+            Step::Reply(text("Error no RSA Private Key set in this slot")),
+        ];
+        let timeouts = Timeouts {
+            connect: Duration::from_millis(10),
+            connect_retry: Duration::from_millis(1),
+            poll: Duration::from_millis(1),
+            status: Duration::from_millis(50),
+            pubkey: Duration::from_millis(50),
+            sign: Duration::from_millis(50),
+            gap: Duration::from_millis(20),
+        };
+        let status = DeviceStatus::Unlocked {
+            version: "v3.0.4-prodc".into(),
+        };
+        let mut device = OnlyKey::from_parts(ScriptedTransport::new(steps), status, timeouts);
+        let slot = |s: &str| s.parse::<Slot>().unwrap();
+        let lines = slot_lines(&mut device, &[slot("ECC2"), slot("rsa3"), slot("2")]).unwrap();
+        device.into_transport().assert_done();
+
+        let ed = onlykey_agent::keys::public_key(&RawPublicKey::Ed25519([0x42; 32]), "")
+            .unwrap()
+            .fingerprint(HashAlg::Sha256)
+            .to_string();
+        assert_eq!(
+            lines,
+            [
+                format!("ECC2   ed25519    {ed}  backup"),
+                "RSA3   empty      -".to_owned()
+            ]
+        );
     }
 }
