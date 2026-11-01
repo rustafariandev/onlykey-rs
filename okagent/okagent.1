@@ -1264,8 +1264,8 @@ Use a P-256 key for GitHub and run a command with it:
 .PP
 .RS
 .EX
-okagent \-\-curve nistp256 pubkey git@github.com
-okagent \-\-curve nistp256 run git@github.com \-\- git push
+okagent pubkey \-\-curve nistp256 git@github.com
+okagent run \-\-curve nistp256 git@github.com \-\- git push
 .EE
 .RE
 .PP
@@ -1288,8 +1288,8 @@ Use an ed25519 key that the OnlyKey app stored in slot 3:
 .PP
 .RS
 .EX
-okagent \-\-slot ECC3 pubkey ferris@legacy.example.com
-okagent \-\-slot ECC3 ssh ferris@legacy.example.com
+okagent pubkey \-\-slot ECC3 ferris@legacy.example.com
+okagent ssh \-\-slot ECC3 ferris@legacy.example.com
 .EE
 .RE
 .PP
@@ -1297,8 +1297,8 @@ Use the RSA key the OnlyKey app stored in slot 1:
 .PP
 .RS
 .EX
-okagent \-\-slot RSA1 pubkey ferris@old.example.com
-okagent \-\-slot RSA1 ssh ferris@old.example.com
+okagent pubkey \-\-slot RSA1 ferris@old.example.com
+okagent ssh \-\-slot RSA1 ferris@old.example.com
 .EE
 .RE
 .PP
