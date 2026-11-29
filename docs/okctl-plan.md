@@ -39,7 +39,7 @@ Only the command line is missing. These can move in any order.
 
 | onlykey-cli | okctl | Missing |
 | --- | --- | --- |
-| `capabilities` | `okctl status --capabilities` | parsing the OKGETLABELS `c` report (magic 202, flags NO_PRESS, DEBUG, DUO, PQC, HKDF_V2) |
+| `capabilities` | `okctl status --capabilities` | blocked on firmware: no firmware source we have answers the OKGETLABELS `c` report (it returns the slot labels). An implementation matching the Python client's layout is on branch `worktree-agent-aeb8f71bde94d217d` (b88ace0), ready if a firmware with the report appears |
 | `webcryptpolicy 0-2` | `okctl config set web-crypt-policy` (done) | added `Setting::WebCryptPolicy` |
 | `backupkeymode 0` (unlock) | `okctl config set backup-key unlocked` (done) | added `Setting::PermitBackupKeyChanges` |
 | `decryptpqc`, `loadpqc` | `okctl kem decapsulate / load` | the library has these; okctl needs file formats for keys and ciphertexts |
