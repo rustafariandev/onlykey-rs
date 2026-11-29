@@ -473,8 +473,9 @@ impl<T: HidTransport> OnlyKey<T> {
     /// secret.
     ///
     /// The firmware asks only for a button press here, not the three
-    /// digits, unless its web-derivation setting says otherwise; `sink`
-    /// still gets the digits.
+    /// digits, unless
+    /// [`Setting::WebDeriveInput`](crate::manage::Setting::WebDeriveInput)
+    /// says otherwise; `sink` still gets the digits.
     pub fn derived_xwing_decapsulate(
         &mut self,
         label: &[u8; 32],

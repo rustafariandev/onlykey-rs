@@ -455,6 +455,11 @@ pub enum Setting {
     LockBackupKey,
     DerivedKeyInput(UserInput),
     StoredKeyInput(UserInput),
+    /// How the user confirms a request for a key the token derives from its
+    /// web derivation key: the derived X-Wing key here, and the keys web
+    /// apps derive over FIDO2. Unlike the other two, button press is the
+    /// default.
+    WebDeriveInput(UserInput),
     SecondProfile(SecondProfile),
     /// LED brightness, 1 to 10.
     LedBrightness(u8),
@@ -488,6 +493,7 @@ impl Setting {
             Setting::HmacNeedsPress(press) => (1, 26, u8::from(!press)),
             Setting::SysadminMode(on) => (1, 27, u8::from(on)),
             Setting::TouchSense(level) => (1, 28, in_range("touch sensitivity", level, 2, 100)?),
+            Setting::WebDeriveInput(input) => (1, 30, input as u8),
         })
     }
 }
@@ -1047,6 +1053,35 @@ mod tests {
             );
         }
         ok.wipe_slot(slot("5b")).unwrap();
+        ok.into_transport().assert_done();
+    }
+
+    /// Field 30, recorded from onlykey 1.3.1, with the firmware's replies.
+    #[test]
+    fn web_derive_input_matches_python() {
+        let g = crate::goldens::load();
+        let mut steps = Vec::new();
+        for name in ["webderivemode_0", "webderivemode_1"] {
+            steps.extend(crate::goldens::writes(&g["settings_frames"][name]));
+            steps.push(Step::Reply(text(
+                "Successfully set web and agent derived key mode",
+            )));
+        }
+        steps.extend(crate::goldens::writes(
+            &g["settings_frames"]["webderivemode_0"],
+        ));
+        steps.push(Step::Reply(text("Error not in config mode")));
+        let mut ok = device(steps);
+        for input in [UserInput::ChallengeCode, UserInput::ButtonPress] {
+            assert_eq!(
+                ok.apply_setting(Setting::WebDeriveInput(input)).unwrap(),
+                "Successfully set web and agent derived key mode"
+            );
+        }
+        assert!(matches!(
+            ok.apply_setting(Setting::WebDeriveInput(UserInput::ChallengeCode)),
+            Err(DeviceError::ConfigModeRequired)
+        ));
         ok.into_transport().assert_done();
     }
 

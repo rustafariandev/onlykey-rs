@@ -24,6 +24,7 @@ Keys written:
   restore           a synthetic backup, its parsed bytes, and the reports
                     of restore_from_backup and set_backup_passphrase
   pin_frames        the bare PIN requests `onlykey-cli init` sends
+  settings_frames   setslot reports for settings onlykey 1.2.10 lacked
 
 Left out on purpose:
   - KEM key generation and the stored KEM public key request. The age
@@ -227,6 +228,16 @@ def record_pins():
     return frames
 
 
+def record_settings():
+    from onlykey.client import MessageField
+    frames = {}
+    for value in (0, 1):
+        ok = client()
+        ok.setslot(1, MessageField.WEBDERIVEMODE, value)
+        frames[f"webderivemode_{value}"] = ok._hid.writes
+    return frames
+
+
 def record_challenges():
     payloads = [b"", b"\x00", bytes(range(32)), pattern(9, 57), pattern(10, 100),
                 pattern(11, 741), pattern(12, 1152)]
@@ -285,5 +296,6 @@ goldens["decrypt_inputs"] = {
 goldens["sign_frames_v2"] = record_sign_v2()
 goldens["restore"] = record_restore()
 goldens["pin_frames"] = record_pins()
+goldens["settings_frames"] = record_settings()
 GOLDENS.write_text(json.dumps(goldens, indent=1))
 print(f"recorded {len(decrypt_frames)} decrypt requests and the rest in {GOLDENS}")
