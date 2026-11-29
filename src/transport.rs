@@ -250,6 +250,55 @@ fn is_bootloader(info: &DeviceInfo) -> bool {
     (info.vendor_id(), info.product_id()) == BOOTLOADER_USB_ID
 }
 
+/// What choosing a bootloader interface needs to know of one.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct BootloaderInterface {
+    path: String,
+    /// The USB serial string; empty when the device reports none.
+    serial: String,
+    /// The USB interface number, -1 when unknown.
+    interface: i32,
+}
+
+impl BootloaderInterface {
+    fn of(info: &DeviceInfo) -> Self {
+        BootloaderInterface {
+            path: info.path().to_string_lossy().into_owned(),
+            serial: info.serial_number().unwrap_or_default().to_owned(),
+            interface: info.interface_number(),
+        }
+    }
+}
+
+/// The interface to load each attached bootloader through, one per USB
+/// device, in path order.
+///
+/// hidapi lists every HID interface of a device apart, and on Linux their
+/// paths (`/dev/hidrawN`) do not show which device they belong to. So
+/// interfaces are grouped by serial string, and within a group each
+/// interface number counts once per device: two interfaces numbered 0 are
+/// two bootloaders, interfaces 0 and 1 are one. Of each device the
+/// lowest-numbered interface is chosen, the one the OnlyKey app opens: it
+/// takes the first interface under the bootloader's USB ids, whatever its
+/// usage page.
+fn choose_bootloaders(mut interfaces: Vec<BootloaderInterface>) -> Vec<BootloaderInterface> {
+    interfaces
+        .sort_by(|a, b| (&a.serial, a.interface, &a.path).cmp(&(&b.serial, b.interface, &b.path)));
+    let mut chosen = Vec::new();
+    for group in interfaces.chunk_by(|a, b| a.serial == b.serial) {
+        let devices = group
+            .chunk_by(|a, b| a.interface == b.interface)
+            .map(<[_]>::len)
+            .max()
+            .unwrap_or(0);
+        // The lowest-numbered interface of each device comes first; should
+        // a device lack it, the next ones stand in.
+        chosen.extend(group.iter().take(devices).cloned());
+    }
+    chosen.sort_by(|a, b| a.path.cmp(&b.path));
+    chosen
+}
+
 /// Whether an enumerated HID interface is a FIDO authenticator to sign with:
 /// one whose path contains `wanted`, or else any but an OnlyKey.
 fn is_fido_candidate(
@@ -287,26 +336,42 @@ impl HidapiTransport {
     }
 
     /// Open the attached OnlyKey bootloader, or `None` if there is none.
-    /// The OnlyKey app takes its first interface, and so does this.
+    /// Of its interfaces this takes the one the OnlyKey app takes, the
+    /// first (see [`HidapiTransport::bootloader_paths`]).
     pub fn open_bootloader() -> Result<Option<Self>, TransportError> {
-        match Self::open_with(
-            "OnlyKey bootloader",
-            is_bootloader,
-            TransportError::NotFound,
-        ) {
-            Ok(transport) => Ok(Some(transport)),
-            Err(TransportError::NotFound) => Ok(None),
-            Err(e) => Err(e),
+        let api = Self::refreshed_api()?;
+        let candidates = Self::candidates(&api, is_bootloader);
+        let chosen = choose_bootloaders(
+            candidates
+                .iter()
+                .map(|info| BootloaderInterface::of(info))
+                .collect(),
+        );
+        let Some(first) = chosen.first() else {
+            return Ok(None);
+        };
+        if chosen.len() > 1 {
+            tracing::warn!(count = chosen.len(), chosen = %first.path, "several OnlyKey bootloaders attached");
         }
+        let info = candidates
+            .iter()
+            .find(|info| info.path().to_string_lossy() == first.path)
+            .expect("chosen from the candidates");
+        Self::open_info(&api, info, "OnlyKey bootloader").map(Some)
     }
 
-    /// The paths of every attached OnlyKey bootloader interface. Nothing is
-    /// opened.
+    /// The path of each attached OnlyKey bootloader, one per USB device
+    /// however many HID interfaces it has: the interface
+    /// [`HidapiTransport::open_bootloader`] opens. Nothing is opened.
     pub fn bootloader_paths() -> Result<Vec<String>, TransportError> {
         let api = Self::refreshed_api()?;
-        Ok(Self::candidates(&api, is_bootloader)
+        let interfaces = Self::candidates(&api, is_bootloader)
             .into_iter()
-            .map(|info| info.path().to_string_lossy().into_owned())
+            .map(BootloaderInterface::of)
+            .collect();
+        Ok(choose_bootloaders(interfaces)
+            .into_iter()
+            .map(|b| b.path)
             .collect())
     }
 
@@ -690,6 +755,58 @@ mod tests {
             0
         ));
         assert!(!is_keyboard((0x1050, 0x0407), None, KEYBOARD_USAGE, 0));
+    }
+
+    fn boot(path: &str, serial: &str, interface: i32) -> BootloaderInterface {
+        BootloaderInterface {
+            path: path.into(),
+            serial: serial.into(),
+            interface,
+        }
+    }
+
+    #[test]
+    fn a_bootloader_with_several_interfaces_counts_once() {
+        let paths = |v: Vec<BootloaderInterface>| -> Vec<String> {
+            choose_bootloaders(v).into_iter().map(|b| b.path).collect()
+        };
+        // One device, two interfaces: its first interface, whatever the paths.
+        assert_eq!(
+            paths(vec![
+                boot("/dev/hidraw7", "", 1),
+                boot("/dev/hidraw8", "", 0)
+            ]),
+            ["/dev/hidraw8"]
+        );
+        assert_eq!(paths(vec![boot("/dev/hidraw4", "", 0)]), ["/dev/hidraw4"]);
+        // Two devices with the same (or no) serial: interface 0 twice.
+        assert_eq!(
+            paths(vec![
+                boot("/dev/hidraw5", "", 1),
+                boot("/dev/hidraw2", "", 0),
+                boot("/dev/hidraw4", "", 0),
+                boot("/dev/hidraw3", "", 1),
+            ]),
+            ["/dev/hidraw2", "/dev/hidraw4"]
+        );
+        // Two devices told apart by serial.
+        assert_eq!(
+            paths(vec![
+                boot("/dev/hidraw2", "A", 0),
+                boot("/dev/hidraw3", "A", 1),
+                boot("/dev/hidraw4", "B", 0),
+            ]),
+            ["/dev/hidraw2", "/dev/hidraw4"]
+        );
+        // Interface numbers unknown: each interface counts, as before.
+        assert_eq!(
+            paths(vec![
+                boot("/dev/hidraw3", "", -1),
+                boot("/dev/hidraw2", "", -1)
+            ]),
+            ["/dev/hidraw2", "/dev/hidraw3"]
+        );
+        assert!(paths(vec![]).is_empty());
     }
 
     #[test]

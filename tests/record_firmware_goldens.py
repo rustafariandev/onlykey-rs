@@ -1,10 +1,18 @@
 """Record what the Python OnlyKey client writes to load a firmware file.
 
 Drives `OnlyKey.load_firmware` from onlykey 1.3.1 (`onlykey.client`)
-against a fake HID device that answers the way the OnlyKey app's mock
-bootloader does (`MockTransport.handleFirmware`), and stores the result in
+against a fake HID device that gives, in order, the replies the Python
+client waits for (listed under `replies` below), and stores the result in
 tests/goldens_firmware.json. The Rust tests in src/firmware.rs compare with
 it byte for byte. Nothing here touches a real device.
+
+This is not how the OnlyKey app's mock bootloader answers
+(`MockTransport.handleFirmware`): that sends both "NEXT BLOCK" and
+"SUCCESSFULLY LOADED FW" after every block's last chunk, whichever block it
+is, and the app (like the Python client) skips the one it does not expect.
+The goldens keep one end-of-block reply per block, the one awaited; the
+Rust test `a_load_completes_against_the_apps_mock_bootloader` covers the
+mock's pattern.
 
     python3 -P tests/record_firmware_goldens.py
 

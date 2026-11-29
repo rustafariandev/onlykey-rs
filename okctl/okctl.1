@@ -925,7 +925,8 @@ public keys, which come from the seeds.
 Load signed firmware onto the token, as the OnlyKey app's Firmware tab does.
 .B This replaces the token's firmware, and a load that stops part way leaves
 .B the token unusable until a load completes.
-Keep the token plugged in and okctl running until it says it is done, and
+Keep the token plugged in and okctl running until it says it is done, close
+the OnlyKey app (it talks to the token and its bootloader on its own), and
 have a current backup of the token before you start.
 .I file
 is a firmware release's signed file, such as
@@ -933,7 +934,8 @@ is a firmware release's signed file, such as
 hex lines between
 .B "\-\-\-\-\-BEGIN SIGNED FIRMWARE\-\-\-\-\-"
 and
-.BR "\-\-\-\-\-END SIGNED FIRMWARE\-\-\-\-\-" .
+.BR "\-\-\-\-\-END SIGNED FIRMWARE\-\-\-\-\-" ,
+both of which it must have, so a file cut short is refused.
 okctl checks it as
 .B firmware verify
 does before it touches the token, and refuses the file if anything is wrong;
@@ -945,10 +947,27 @@ it also refuses a file whose SHA\-256 is not
 the one published with the release (the OnlyKey app checks it the same way).
 Only the token's bootloader can check the firmware's signatures.
 .IP
-The token must be unlocked, in config mode (hold button 6 until it flashes
-red, then enter the PIN), and running production firmware; otherwise okctl
-or the token refuses, and the token is left as it was.
+The token must be unlocked, in config mode (hold button 6 for 5 or more
+seconds and release; the light turns off; re\-enter the PIN, and the token
+flashes red), and running production firmware; otherwise okctl or the token
+refuses, and the token is left as it was.
 A token with no PIN set is refused too.
+On Linux, okctl first reads the udev rules, and refuses, leaving the token as
+it was, when the rules in effect name the OnlyKey (1d50:60fc) but not its
+bootloader: usually an older copy of
+.B 49\-onlykey.rules
+in
+.I /etc/udev/rules.d
+that hides the packaged one.
+It then names the file and the line to add,
+.IP
+.EX
+SUBSYSTEMS=="usb", ATTRS{idVendor}=="0000", ATTRS{idProduct}=="b001", TAG+="uaccess"
+.EE
+.IP
+after which
+.B sudo udevadm control \-\-reload\-rules
+applies it.
 okctl prints the file's block count, the version its name gives and its
 SHA\-256, the version the token runs (and warns of a downgrade), warns, and
 loads only if you answer
@@ -959,17 +978,24 @@ or without asking with
 The token then restarts into its bootloader, which enumerates as a different
 USB device (vendor 0000, product b001; on Linux the udev rule must cover it
 too), and okctl waits up to 30 seconds for it, then sends the blocks and shows
-its progress.
+its progress; the token flashes white while it loads.
 When the bootloader has taken the last block, the token restarts into the new
 firmware: enter its PIN and check the version with
 .BR "okctl status" .
+If the bootloader appears but cannot be opened (permission denied), okctl
+gives the udev line above to add; replugging does not help.
 .IP
-.B If the load stops part way
-(the bootloader refuses a block, stops answering, or the token is unplugged),
-the token stays in its bootloader, waiting for firmware: unplug it, plug it
-back in, and run the same
+.BR "If the load stops part way" ,
+the token stays in its bootloader, waiting for firmware, and okctl says how
+to retry.
+If the token was unplugged, plug it back in and run the same
 .B firmware update
 again.
+If the bootloader stopped answering, it may still be writing its flash: leave
+the token plugged in until its light stops flashing white, then unplug it,
+plug it back in, and run the same command again.
+If the bootloader refused the file, the same file fails the same way:
+download the release again and check its SHA\-256 before loading it.
 okctl finds the bootloader and loads the file into it from the first block,
 without asking the token to restart.
 okctl loads only when exactly one OnlyKey, or one OnlyKey bootloader, is

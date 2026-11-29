@@ -24,13 +24,17 @@
 //!    answers every report with "RECEIVED OKFWUPDATE", each block but the
 //!    last with "NEXT BLOCK", and the last with "SUCCESSFULLY LOADED FW",
 //!    after which the token restarts into the new firmware. The next report
-//!    goes only after the answer to the last one.
+//!    goes only after the answer to the last one. As in the app, a reply
+//!    with "error" in it stops the load, and any other reply but the one
+//!    awaited is skipped, the wrong one of "NEXT BLOCK" and "SUCCESSFULLY
+//!    LOADED FW" too (the app's mock bootloader sends both after every
+//!    block): the time limit decides.
 //!
 //! [`update`] runs all three. Once the token is in its bootloader it stays
 //! there until a load completes, so a failure from then on is
-//! [`FirmwareError::Interrupted`], which says how to retry: replug the token
-//! and load the same file again, from the first block, straight into the
-//! bootloader.
+//! [`FirmwareError::Interrupted`], which says how to retry ([`Retry`]):
+//! load the file again, from the first block, straight into the
+//! bootloader, or a fresh copy of the release if the bootloader refused it.
 //!
 //! ```no_run
 //! use onlykey_agent::firmware::{self, Firmware, FirmwareTimeouts, Start};
@@ -68,11 +72,95 @@ pub const END: &str = "-----END SIGNED FIRMWARE-----";
 /// (`_send_firmware_chunk('1234', 'FF')`). The firmware does not read it.
 const RESTART_PAYLOAD: [u8; 2] = [0x12, 0x34];
 
-/// What to tell the user once the token is in its bootloader and the load
-/// did not complete.
-const RETRY_FROM_BOOTLOADER: &str = "The OnlyKey is in its bootloader and stays there until a \
-    firmware load completes: unplug it, plug it back in, and run the update again with the same \
-    file, which loads it from the first block";
+/// The udev rule line that lets the user at the machine open the OnlyKey's
+/// bootloader on Linux, as packaging/common/49-onlykey.rules has it.
+pub const BOOTLOADER_UDEV_RULE: &str =
+    r#"SUBSYSTEMS=="usb", ATTRS{idVendor}=="0000", ATTRS{idProduct}=="b001", TAG+="uaccess""#;
+
+/// The start of every piece of advice once the token is in its bootloader.
+const IN_BOOTLOADER: &str =
+    "The OnlyKey is in its bootloader and stays there until a firmware load completes";
+
+/// What to do after a load stopped part way, which depends on how it
+/// stopped.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Retry {
+    /// The token went away: replug it and load the same file again.
+    Replug,
+    /// The bootloader did not answer in time. It may still be writing to
+    /// its flash, so the token is not to be unplugged yet.
+    WaitForLight,
+    /// The bootloader refused the file, so the same file would fail again.
+    FreshFile,
+}
+
+impl std::fmt::Display for Retry {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Retry::Replug => write!(
+                f,
+                "{IN_BOOTLOADER}: unplug it, plug it back in, and run the update again with the \
+                 same file, which loads it from the first block"
+            ),
+            Retry::WaitForLight => write!(
+                f,
+                "{IN_BOOTLOADER}. It may still be writing its flash: leave it plugged in until its \
+                 light stops flashing white, then unplug it, plug it back in, and run the update \
+                 again with the same file, which loads it from the first block. If the load stops \
+                 at the same block again, download the release file again and check its SHA-256"
+            ),
+            Retry::FreshFile => write!(
+                f,
+                "{IN_BOOTLOADER}. It refused this file, so loading the same file again fails the \
+                 same way: download the firmware release file again, check its SHA-256 against \
+                 the one published with the release, unplug the OnlyKey, plug it back in, and \
+                 load the new file"
+            ),
+        }
+    }
+}
+
+/// How to let the user open the bootloader, once permission was denied.
+fn bootloader_access_hint() -> String {
+    if cfg!(target_os = "linux") {
+        format!(
+            "The udev rule for the OnlyKey does not cover its bootloader (USB id 0000:b001), \
+             often because an older copy of 49-onlykey.rules in /etc/udev/rules.d overrides the \
+             one installed with okagent. Add this line to the rule file in use:\n    \
+             {BOOTLOADER_UDEV_RULE}\nthen run `sudo udevadm control --reload-rules && sudo \
+             udevadm trigger`, and run the update again with the same file, which loads straight into the attached bootloader. \
+             {IN_BOOTLOADER}; unplugging it does not fix this"
+        )
+    } else {
+        format!(
+            "Close any other program that has it open, such as the OnlyKey app, and run the \
+             update again with the same file, which loads straight into the attached bootloader. \
+             {IN_BOOTLOADER}"
+        )
+    }
+}
+
+fn not_found_message(
+    timeout: &Duration,
+    last_error: &Option<String>,
+    restart_error: &Option<String>,
+) -> String {
+    let start = match restart_error {
+        None => "the OnlyKey accepted the request to restart into its bootloader".to_owned(),
+        Some(e) => format!(
+            "the OnlyKey stopped answering after the request to restart into its bootloader ({e})"
+        ),
+    };
+    let last = last_error
+        .as_ref()
+        .map(|e| format!(" (last error: {e})"))
+        .unwrap_or_default();
+    format!(
+        "{start}, but no bootloader could be opened within {timeout:?}{last}. Unplug the OnlyKey, \
+         plug it back in, and run the update again with the same file: it loads straight into an \
+         attached bootloader"
+    )
+}
 
 #[derive(Debug, Error, PartialEq, Eq)]
 pub enum FirmwareError {
@@ -88,6 +176,11 @@ pub enum FirmwareError {
     OddLength(usize),
     #[error("the file holds no firmware blocks")]
     Empty,
+    #[error(
+        "the file does not end with {END}, so it is cut short; download the firmware release \
+         file again"
+    )]
+    NoEnd,
     #[error("{0:?} is not a SHA-256 digest of 64 hex digits")]
     BadDigest(String),
     #[error("the file's SHA-256 is {actual}, not the expected {expected}")]
@@ -102,29 +195,27 @@ pub enum FirmwareError {
          If it restarted anyway, run the update again: it loads straight into an attached bootloader"
     )]
     NoRestartReply(Duration),
-    #[error(
-        "the OnlyKey left to restart into its bootloader, but no bootloader could be opened within \
-         {timeout:?}{}. Unplug the OnlyKey, plug it back in, and run the update again with the same \
-         file: it loads straight into an attached bootloader",
-        .last_error.as_ref().map(|e| format!(" (last error: {e})")).unwrap_or_default()
-    )]
+    #[error("{}", not_found_message(.timeout, .last_error, .restart_error))]
     BootloaderNotFound {
         timeout: Duration,
+        /// The last error opening the bootloader, if any.
         last_error: Option<String>,
+        /// Why the running firmware stopped answering after the restart
+        /// request, when it went without saying it would restart.
+        restart_error: Option<String>,
     },
-    #[error("firmware load stopped at block {block} of {total}: {reason}. {RETRY_FROM_BOOTLOADER}")]
+    #[error(
+        "the OnlyKey bootloader is attached at {path}, but it cannot be opened: permission denied. {}",
+        bootloader_access_hint()
+    )]
+    BootloaderPermissionDenied { path: String },
+    #[error("firmware load stopped at block {block} of {total}: {reason}. {retry}")]
     Interrupted {
         block: usize,
         total: usize,
         reason: String,
+        retry: Retry,
     },
-    #[error(
-        "the bootloader reported the firmware loaded after block {block}, but the file has \
-         {total}; the file is not what the bootloader expects. If the OnlyKey does not start \
-         normally, it is in its bootloader: unplug it, plug it back in, and load a firmware file \
-         from a release"
-    )]
-    EndedEarly { block: usize, total: usize },
 }
 
 /// A signed firmware file, parsed and checked.
@@ -149,7 +240,8 @@ impl Firmware {
     /// are skipped, and so are lines that start with `--`, as the OnlyKey
     /// app does. Stricter than the app and the Python client, which read
     /// any line, the text must open with [`BEGIN`], may hold only one
-    /// firmware, and must end at [`END`] if it has one; and every block
+    /// firmware, and must end at [`END`], so a file cut short between
+    /// blocks is refused; and every block
     /// must be whole hex before anything is sent, where the Python client
     /// would stop part way through the load.
     pub fn parse(text: &str) -> Result<Self, FirmwareError> {
@@ -197,6 +289,9 @@ impl Firmware {
         }
         if blocks.is_empty() {
             return Err(FirmwareError::Empty);
+        }
+        if !ended {
+            return Err(FirmwareError::NoEnd);
         }
         Ok(Firmware { blocks, sha256 })
     }
@@ -306,6 +401,17 @@ pub fn is_production(version: &str) -> bool {
     version.contains("-prod")
 }
 
+/// How the running firmware took the request to restart into its
+/// bootloader.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Restart {
+    /// It said it is restarting.
+    Confirmed,
+    /// Reading its answer failed, with this error: it may have restarted
+    /// before it answered, or the connection failed.
+    Vanished(String),
+}
+
 impl<T: HidTransport> OnlyKey<T> {
     /// Ask the running firmware to restart into its bootloader, which
     /// needs config mode. On success the token is gone, so this takes the
@@ -315,7 +421,10 @@ impl<T: HidTransport> OnlyKey<T> {
     /// (which the firmware would take, but whose firmware version cannot be
     /// read to check it), and one not running production firmware. A
     /// refusal from the firmware leaves the token as it was.
-    pub fn request_bootloader(mut self, timeouts: &FirmwareTimeouts) -> Result<(), DeviceError> {
+    pub fn request_bootloader(
+        mut self,
+        timeouts: &FirmwareTimeouts,
+    ) -> Result<Restart, DeviceError> {
         let version = self.require_unlocked()?;
         if !is_production(version) {
             return Err(FirmwareError::NotProduction {
@@ -332,10 +441,11 @@ impl<T: HidTransport> OnlyKey<T> {
                 Err(DeviceError::NoResponse(_)) => {
                     return Err(FirmwareError::NoRestartReply(timeouts.restart_reply).into());
                 }
-                // Gone before it answered: it is restarting.
+                // Gone before it answered: it is likely restarting, but
+                // this cannot tell that from a failing connection.
                 Err(DeviceError::Transport(e)) => {
                     tracing::debug!(error = %e, "OnlyKey went away after the restart request");
-                    return Ok(());
+                    return Ok(Restart::Vanished(e.to_string()));
                 }
                 Err(e) => return Err(e),
                 Ok(Response::DeviceError(text)) => {
@@ -347,7 +457,7 @@ impl<T: HidTransport> OnlyKey<T> {
                     let text = protocol::report_text(&report);
                     if text.contains("REBOOTING") || text.contains("SUCCESSFULL") {
                         tracing::debug!(%text, "OnlyKey restarting into its bootloader");
-                        return Ok(());
+                        return Ok(Restart::Confirmed);
                     }
                     tracing::debug!(%text, "skipping reply before the restart");
                 }
@@ -364,7 +474,9 @@ impl<T: HidTransport> OnlyKey<T> {
 /// Call `open` until it finds the bootloader (`Ok(Some)`), for up to
 /// [`FirmwareTimeouts::bootloader`]. Errors are retried too: on Linux the
 /// new device node may not be accessible for a moment after it appears.
-/// For hardware, `open` is
+/// If it is still refused at the end, the error is
+/// [`FirmwareError::BootloaderPermissionDenied`], which says how to grant
+/// access (replugging does not). For hardware, `open` is
 /// [`HidapiTransport::open_bootloader`](crate::transport::HidapiTransport::open_bootloader).
 pub fn wait_for_bootloader<U: HidTransport>(
     mut open: impl FnMut() -> Result<Option<U>, TransportError>,
@@ -372,19 +484,28 @@ pub fn wait_for_bootloader<U: HidTransport>(
 ) -> Result<Bootloader<U>, DeviceError> {
     let deadline = Instant::now() + timeouts.bootloader;
     let mut last_error = None;
+    let mut denied = None;
     loop {
         match open() {
             Ok(Some(transport)) => return Ok(Bootloader::new(transport, *timeouts)),
             Ok(None) => {}
             Err(e) => {
                 tracing::debug!(error = %e, "cannot open the bootloader yet");
+                denied = match &e {
+                    TransportError::PermissionDenied { path } => Some(path.clone()),
+                    _ => None,
+                };
                 last_error = Some(e.to_string());
             }
         }
         if Instant::now() >= deadline {
+            if let Some(path) = denied {
+                return Err(FirmwareError::BootloaderPermissionDenied { path }.into());
+            }
             return Err(FirmwareError::BootloaderNotFound {
                 timeout: timeouts.bootloader,
                 last_error,
+                restart_error: None,
             }
             .into());
         }
@@ -431,6 +552,9 @@ impl<U: HidTransport> Bootloader<U> {
         progress(0, total);
         for (i, block) in firmware.blocks.iter().enumerate() {
             let number = i + 1;
+            if number > 1 {
+                self.drop_stale(number - 1, total)?;
+            }
             let chunks: Vec<&[u8]> = block.chunks(CHUNK_SIZE).collect();
             for (j, chunk) in chunks.iter().enumerate() {
                 let more = j + 1 < chunks.len();
@@ -438,7 +562,7 @@ impl<U: HidTransport> Bootloader<U> {
                 let report = protocol::encode_report(Opcode::FwUpdate, Some(flag), None, chunk)?;
                 self.transport
                     .write_report(&report)
-                    .map_err(|e| interrupted(number, total, disconnected(&e)))?;
+                    .map_err(|e| interrupted(number, total, disconnected(&e), Retry::Replug))?;
                 if more {
                     self.await_ack(Ack::Chunk, number, total)?;
                 }
@@ -467,10 +591,37 @@ impl<U: HidTransport> Bootloader<U> {
         }
     }
 
+    /// Read, without waiting, the replies already in after block `block`
+    /// was taken, such as the "SUCCESSFULLY LOADED FW" the app's mock
+    /// sends after "NEXT BLOCK", so they are not read as answers to the
+    /// next block; the app drops replies that come when it awaits none.
+    /// One with "error" in it still stops the load.
+    fn drop_stale(&mut self, block: usize, total: usize) -> Result<(), DeviceError> {
+        for _ in 0..16 {
+            let report = match self.transport.read_report(Duration::ZERO) {
+                Ok(Some(report)) => report,
+                // A device gone shows on the next write.
+                Ok(None) | Err(_) => return Ok(()),
+            };
+            if is_filler(&report) {
+                continue;
+            }
+            let text = protocol::report_text(&report);
+            if text.to_ascii_lowercase().contains("error") {
+                let reason = format!("the bootloader refused it: {text}");
+                return Err(interrupted(block, total, reason, Retry::FreshFile));
+            }
+            tracing::debug!(%text, "dropping a bootloader reply that came after its block");
+        }
+        Ok(())
+    }
+
     /// Wait for `ack` to the report just sent for block `block`. Any reply
-    /// with "error" in it, as the app reads them, is a refusal; other
-    /// replies are skipped, as the app and the Python client do, except the
-    /// wrong one of "NEXT BLOCK" and "SUCCESSFULLY LOADED FW".
+    /// with "error" in it, as the app reads them, is a refusal. Every other
+    /// reply is skipped, as the app and the Python client do, the wrong one
+    /// of "NEXT BLOCK" and "SUCCESSFULLY LOADED FW" too: the app's mock
+    /// bootloader sends both after every block, and the app waits on for
+    /// the one it expects until its time limit.
     fn await_ack(&mut self, ack: Ack, block: usize, total: usize) -> Result<(), DeviceError> {
         let timeout = match ack {
             Ack::Chunk => self.timeouts.chunk_ack,
@@ -481,12 +632,12 @@ impl<U: HidTransport> Bootloader<U> {
             let left = deadline.saturating_duration_since(Instant::now());
             if left.is_zero() {
                 let reason = format!("no answer from the bootloader within {timeout:?}");
-                return Err(interrupted(block, total, reason));
+                return Err(interrupted(block, total, reason, Retry::WaitForLight));
             }
             let report = match self.transport.read_report(left.min(self.timeouts.poll)) {
                 Ok(Some(report)) => report,
                 Ok(None) => continue,
-                Err(e) => return Err(interrupted(block, total, disconnected(&e))),
+                Err(e) => return Err(interrupted(block, total, disconnected(&e), Retry::Replug)),
             };
             if is_filler(&report) {
                 continue;
@@ -495,25 +646,17 @@ impl<U: HidTransport> Bootloader<U> {
             let lower = text.to_ascii_lowercase();
             if lower.contains("error") {
                 let reason = format!("the bootloader refused it: {text}");
-                return Err(interrupted(block, total, reason));
+                return Err(interrupted(block, total, reason, Retry::FreshFile));
             }
-            let received = lower.contains("received okfwupdate");
-            let next = lower.contains("next block");
-            let loaded = lower.contains("successfully loaded fw");
-            match ack {
-                Ack::Chunk if received => return Ok(()),
-                Ack::NextBlock if next => return Ok(()),
-                Ack::NextBlock if loaded => {
-                    return Err(FirmwareError::EndedEarly { block, total }.into());
-                }
-                Ack::Loaded if loaded => return Ok(()),
-                Ack::Loaded if next => {
-                    let reason = "the bootloader asks for another block, but the file has no \
-                                  more, so it is cut short";
-                    return Err(interrupted(block, total, reason.into()));
-                }
-                _ => tracing::debug!(%text, ?ack, "skipping bootloader reply"),
+            let wanted = match ack {
+                Ack::Chunk => "received okfwupdate",
+                Ack::NextBlock => "next block",
+                Ack::Loaded => "successfully loaded fw",
+            };
+            if lower.contains(wanted) {
+                return Ok(());
             }
+            tracing::debug!(%text, ?ack, "skipping bootloader reply");
         }
     }
 
@@ -531,11 +674,12 @@ fn disconnected(e: &TransportError) -> String {
     format!("the OnlyKey stopped answering ({e})")
 }
 
-fn interrupted(block: usize, total: usize, reason: String) -> DeviceError {
+fn interrupted(block: usize, total: usize, reason: String, retry: Retry) -> DeviceError {
     FirmwareError::Interrupted {
         block,
         total,
         reason,
+        retry,
     }
     .into()
 }
@@ -572,9 +716,24 @@ pub fn update<T: HidTransport, U: HidTransport>(
     let mut bootloader = match start {
         Start::InBootloader(transport) => Bootloader::new(transport, *timeouts),
         Start::Running(device) => {
-            device.request_bootloader(timeouts)?;
+            let restart = device.request_bootloader(timeouts)?;
             events(UpdateEvent::Restarting(timeouts.bootloader));
-            wait_for_bootloader(open_bootloader, timeouts)?
+            wait_for_bootloader(open_bootloader, timeouts).map_err(|e| match (e, restart) {
+                (
+                    DeviceError::FirmwareUpdate(FirmwareError::BootloaderNotFound {
+                        timeout,
+                        last_error,
+                        ..
+                    }),
+                    Restart::Vanished(error),
+                ) => FirmwareError::BootloaderNotFound {
+                    timeout,
+                    last_error,
+                    restart_error: Some(error),
+                }
+                .into(),
+                (e, _) => e,
+            })?
         }
     };
     events(UpdateEvent::InBootloader);
@@ -589,6 +748,21 @@ mod tests {
     use crate::device::Timeouts;
     use crate::transport::fake::{ScriptedTransport, Step};
     use serde_json::Value;
+    use std::sync::{Arc, Mutex};
+
+    /// A scripted transport the test keeps a hold of, to check after it
+    /// was handed over that its whole script was used.
+    struct Shared(Arc<Mutex<ScriptedTransport>>);
+
+    impl HidTransport for Shared {
+        fn write_report(&mut self, report: &Report) -> Result<(), TransportError> {
+            self.0.lock().unwrap().write_report(report)
+        }
+
+        fn read_report(&mut self, timeout: Duration) -> Result<Option<Report>, TransportError> {
+            self.0.lock().unwrap().read_report(timeout)
+        }
+    }
 
     fn goldens() -> Value {
         serde_json::from_str(include_str!("../tests/goldens_firmware.json")).unwrap()
@@ -619,6 +793,10 @@ mod tests {
     }
 
     fn device(steps: Vec<Step>, version: &str) -> OnlyKey<ScriptedTransport> {
+        device_on(ScriptedTransport::new(steps), version)
+    }
+
+    fn device_on<T: HidTransport>(transport: T, version: &str) -> OnlyKey<T> {
         let timeouts = Timeouts {
             connect: Duration::from_millis(10),
             connect_retry: Duration::from_millis(1),
@@ -631,7 +809,7 @@ mod tests {
         let status = DeviceStatus::Unlocked {
             version: version.into(),
         };
-        OnlyKey::from_parts(ScriptedTransport::new(steps), status, timeouts)
+        OnlyKey::from_parts(transport, status, timeouts)
     }
 
     fn golden_firmware() -> Firmware {
@@ -713,10 +891,10 @@ mod tests {
             "the fake answers as the recorded device did"
         );
 
-        let mut boot = Some(ScriptedTransport::new(boot_steps));
+        let script = Arc::new(Mutex::new(ScriptedTransport::new(boot_steps)));
+        let mut boot = Some(Shared(script.clone()));
         let mut events = Vec::new();
         let opener = || Ok(boot.take());
-        // A step left unanswered would stop the load before its last event.
         update(
             Start::Running(restart),
             opener,
@@ -725,6 +903,7 @@ mod tests {
             &mut |e| events.push(e),
         )
         .unwrap();
+        script.lock().unwrap().assert_done();
         assert_eq!(events[0], UpdateEvent::Restarting(fast().bootloader));
         assert_eq!(events[1], UpdateEvent::InBootloader);
         assert_eq!(
@@ -745,7 +924,7 @@ mod tests {
             ],
             "v3.1.0-prodc",
         );
-        ok.request_bootloader(&fast()).unwrap();
+        assert_eq!(ok.request_bootloader(&fast()).unwrap(), Restart::Confirmed);
     }
 
     #[test]
@@ -763,15 +942,19 @@ mod tests {
     }
 
     /// The OnlyKey app's parseFirmwareData cases (utils.test.ts), with the
-    /// signed header this parser requires.
+    /// signed header and footer this parser requires.
     #[test]
     fn files_parse_like_the_app_parses_them() {
-        let text = "-----BEGIN SIGNED FIRMWARE-----\naabbcc\n\n-- skip\nddee\n";
+        let text = "-----BEGIN SIGNED FIRMWARE-----\naabbcc\n\n-- skip\nddee\n-----END SIGNED FIRMWARE-----\n";
         let firmware = Firmware::parse(text).unwrap();
         assert_eq!(
             firmware.blocks(),
             [vec![0xaa, 0xbb, 0xcc], vec![0xdd, 0xee]]
         );
+        // The app takes the same text without the END line; this does not,
+        // as a file cut short between blocks looks just like it.
+        let cut = "-----BEGIN SIGNED FIRMWARE-----\naabbcc\n\n-- skip\nddee\n";
+        assert_eq!(Firmware::parse(cut), Err(FirmwareError::NoEnd));
         assert_eq!(
             Firmware::parse("-----BEGIN SIGNED FIRMWARE-----\nnot-hex\n"),
             Err(FirmwareError::NotHex(2))
@@ -793,7 +976,14 @@ mod tests {
     #[test]
     fn files_that_are_not_one_signed_firmware_are_refused() {
         use FirmwareError::*;
-        let cases: [(&str, FirmwareError); 8] = [
+        let cases: [(&str, FirmwareError); 10] = [
+            // Cut short: blocks, or the END line, missing; a part of END
+            // reads as a skipped "--" line.
+            ("-----BEGIN SIGNED FIRMWARE-----\naabb\n", NoEnd),
+            (
+                "-----BEGIN SIGNED FIRMWARE-----\r\naabb\r\nccdd\r\n-----END SIGNED",
+                NoEnd,
+            ),
             ("", NotSignedFirmware),
             ("aabb\n", NotSignedFirmware),
             // The app takes a file without the header; this does not.
@@ -953,35 +1143,126 @@ mod tests {
         assert!(err.to_string().contains("run the update again"), "{err}");
     }
 
+    fn update_without_bootloader(
+        restart: Vec<Step>,
+        open: impl FnMut() -> Result<Option<ScriptedTransport>, TransportError>,
+    ) -> DeviceError {
+        update(
+            Start::Running(device(restart, "v3.1.0-prodc")),
+            open,
+            &golden_firmware(),
+            &fast(),
+            &mut |_| {},
+        )
+        .unwrap_err()
+    }
+
     #[test]
     fn a_bootloader_that_never_appears_times_out() {
         let mut attempts = 0;
-        let err = update(
-            Start::<_, ScriptedTransport>::Running(device(
-                restart_steps("SUCCESSFULL FW LOAD REQUEST, REBOOTING..."),
-                "v3.1.0-prodc",
-            )),
+        let err = update_without_bootloader(
+            restart_steps("SUCCESSFULL FW LOAD REQUEST, REBOOTING..."),
             || {
                 attempts += 1;
-                Err(TransportError::PermissionDenied {
-                    path: "/dev/hidraw9".into(),
-                })
+                Err(TransportError::Hid(hidapi::HidError::HidApiError {
+                    message: "gone".into(),
+                }))
             },
+        );
+        assert!(attempts > 1, "retried");
+        let DeviceError::FirmwareUpdate(FirmwareError::BootloaderNotFound {
+            last_error,
+            restart_error,
+            ..
+        }) = &err
+        else {
+            panic!("{err}");
+        };
+        assert!(last_error.as_deref().unwrap().contains("gone"));
+        assert_eq!(*restart_error, None);
+        let message = err.to_string();
+        assert!(message.starts_with("the OnlyKey accepted"), "{message}");
+        assert!(message.contains("plug it back in"), "{message}");
+    }
+
+    #[test]
+    fn a_read_error_after_the_restart_request_is_not_taken_for_a_restart() {
+        let mut steps = restart_steps("");
+        steps.pop();
+        // The request goes out, then reading fails.
+        let restart = Unplugged {
+            script: ScriptedTransport::new(steps),
+            writes_left: 1,
+            then_reads_fail: true,
+        };
+        let ok = device_on(restart, "v3.1.0-prodc");
+        let err = update(
+            Start::<_, ScriptedTransport>::Running(ok),
+            || Ok(None),
             &golden_firmware(),
             &fast(),
             &mut |_| {},
         )
         .unwrap_err();
-        assert!(attempts > 1, "retried");
-        let DeviceError::FirmwareUpdate(FirmwareError::BootloaderNotFound { last_error, .. }) =
-            &err
+        let DeviceError::FirmwareUpdate(FirmwareError::BootloaderNotFound {
+            restart_error, ..
+        }) = &err
         else {
             panic!("{err}");
         };
-        assert!(last_error.as_deref().unwrap().contains("/dev/hidraw9"));
+        assert!(restart_error.is_some());
         let message = err.to_string();
-        assert!(message.contains("plug it back in"), "{message}");
+        assert!(
+            message.starts_with("the OnlyKey stopped answering"),
+            "{message}"
+        );
+    }
+
+    #[test]
+    fn a_bootloader_that_cannot_be_opened_says_to_fix_access() {
+        let err = update_without_bootloader(
+            restart_steps("SUCCESSFULL FW LOAD REQUEST, REBOOTING..."),
+            || {
+                Err(TransportError::PermissionDenied {
+                    path: "/dev/hidraw9".into(),
+                })
+            },
+        );
+        assert_eq!(
+            err.to_string(),
+            FirmwareError::BootloaderPermissionDenied {
+                path: "/dev/hidraw9".into()
+            }
+            .to_string()
+        );
+        let message = err.to_string();
+        assert!(message.contains("/dev/hidraw9"), "{message}");
         assert!(message.contains("permission denied"), "{message}");
+        assert!(!message.contains("plug it back in"), "{message}");
+        if cfg!(target_os = "linux") {
+            assert!(message.contains(BOOTLOADER_UDEV_RULE), "{message}");
+            assert!(
+                message.contains("udevadm control --reload-rules"),
+                "{message}"
+            );
+        }
+
+        // Refused once, as udev may not have granted access yet, then open.
+        let mut attempts = 0;
+        wait_for_bootloader(
+            || {
+                attempts += 1;
+                if attempts == 1 {
+                    Err(TransportError::PermissionDenied {
+                        path: "/dev/hidraw9".into(),
+                    })
+                } else {
+                    Ok(Some(ScriptedTransport::new(vec![])))
+                }
+            },
+            &fast(),
+        )
+        .unwrap();
     }
 
     #[test]
@@ -1037,12 +1318,18 @@ mod tests {
             FirmwareError::Interrupted {
                 block: 1,
                 total: 4,
-                reason: "the bootloader refused it: ERROR INVALID SIGNATURE".into()
+                reason: "the bootloader refused it: ERROR INVALID SIGNATURE".into(),
+                retry: Retry::FreshFile,
             }
         );
         let message = err.to_string();
         assert!(message.contains("in its bootloader"), "{message}");
-        assert!(message.contains("run the update again"), "{message}");
+        // Loading the same file again would fail the same way.
+        assert!(
+            message.contains("download the firmware release file again"),
+            "{message}"
+        );
+        assert!(!message.contains("with the same file"), "{message}");
     }
 
     #[test]
@@ -1064,8 +1351,16 @@ mod tests {
         steps.pop(); // no answer to the first report
         let (err, _) = load_error(steps);
         assert!(
-            matches!(&err, FirmwareError::Interrupted { block: 1, reason, .. } if reason.contains("no answer")),
+            matches!(&err, FirmwareError::Interrupted { block: 1, reason, retry: Retry::WaitForLight, .. } if reason.contains("no answer")),
             "{err}"
+        );
+        // It may be writing its flash: not to be unplugged at once.
+        let message = err.to_string();
+        assert!(
+            message.contains(
+                "leave it plugged in until its light stops flashing white, then unplug it"
+            ),
+            "{message}"
         );
     }
 
@@ -1124,11 +1419,17 @@ mod tests {
     fn a_disconnect_mid_load_says_the_token_is_in_its_bootloader() {
         // Block 1 is loaded; unplugged right after block 2's one report.
         let (err, progress) = unplugged_load(8, 4, true);
-        let DeviceError::FirmwareUpdate(FirmwareError::Interrupted { block, reason, .. }) = &err
+        let DeviceError::FirmwareUpdate(FirmwareError::Interrupted {
+            block,
+            reason,
+            retry,
+            ..
+        }) = &err
         else {
             panic!("{err}");
         };
         assert_eq!(*block, 2);
+        assert_eq!(*retry, Retry::Replug);
         assert!(reason.contains("stopped answering"), "{reason}");
         assert_eq!(progress, [(0, 4), (1, 4)]);
         let message = err.to_string();
@@ -1148,23 +1449,54 @@ mod tests {
     }
 
     #[test]
-    fn the_wrong_end_of_block_answer_is_an_error() {
-        // The bootloader is done after block 1 of 4.
+    fn the_wrong_end_of_block_answer_is_skipped() {
+        // "SUCCESSFULLY LOADED FW" after block 1 of 4, and nothing more:
+        // skipped, as the app skips it, so the time limit decides.
         let mut steps = first_reports(3);
         steps.push(Step::Reply(text("SUCCESSFULLY LOADED FW")));
-        let (err, _) = load_error(steps);
-        assert_eq!(err, FirmwareError::EndedEarly { block: 1, total: 4 });
-
-        // The bootloader wants a fifth block.
-        let mut steps = golden_load_steps();
-        steps.pop();
-        steps.push(Step::Reply(text("NEXT BLOCK")));
         let (err, transport) = load_error(steps);
         transport.assert_done();
         assert!(
-            matches!(&err, FirmwareError::Interrupted { block: 4, reason, .. } if reason.contains("cut short")),
+            matches!(&err, FirmwareError::Interrupted { block: 1, reason, retry: Retry::WaitForLight, .. } if reason.contains("no answer")),
             "{err}"
         );
+
+        // "NEXT BLOCK" after the last block, then the answer awaited.
+        let mut steps = golden_load_steps();
+        let last = steps.pop().unwrap();
+        steps.push(Step::Reply(text("NEXT BLOCK")));
+        steps.push(last);
+        let mut boot = Bootloader::new(ScriptedTransport::new(steps), fast());
+        boot.load(&golden_firmware(), &mut |_, _| {}).unwrap();
+        boot.into_transport().assert_done();
+    }
+
+    /// The OnlyKey app's mock bootloader (MockTransport.handleFirmware)
+    /// answers a block's last report with "RECEIVED OKFWUPDATE", "NEXT
+    /// BLOCK" and "SUCCESSFULLY LOADED FW", whichever block it is.
+    #[test]
+    fn a_load_completes_against_the_apps_mock_bootloader() {
+        let mut steps = vec![];
+        let g = goldens();
+        for writes in g["block_writes"].as_array().unwrap() {
+            let writes = writes.as_array().unwrap();
+            for (j, w) in writes.iter().enumerate() {
+                steps.push(Step::ExpectWrite(report(w)));
+                steps.push(Step::Reply(text("RECEIVED OKFWUPDATE")));
+                if j + 1 == writes.len() {
+                    steps.push(Step::Reply(text("NEXT BLOCK")));
+                    steps.push(Step::Reply(text("SUCCESSFULLY LOADED FW")));
+                }
+            }
+        }
+        let mut boot = Bootloader::new(ScriptedTransport::new(steps), fast());
+        let mut progress = Vec::new();
+        boot.load(&golden_firmware(), &mut |done, total| {
+            progress.push((done, total))
+        })
+        .unwrap();
+        boot.into_transport().assert_done();
+        assert_eq!(progress, [(0, 4), (1, 4), (2, 4), (3, 4), (4, 4)]);
     }
 
     #[test]
