@@ -75,6 +75,7 @@ pub mod fido;
 pub mod firmware;
 #[cfg(test)]
 mod goldens;
+mod hmac_frame;
 pub mod identity;
 pub mod keys;
 pub mod manage;

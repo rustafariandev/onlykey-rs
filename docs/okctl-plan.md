@@ -51,7 +51,7 @@ Also for Phase 2, found while moving `key load`:
 
 | onlykey-cli | okctl | Missing |
 | --- | --- | --- |
-| `setkey HMAC1 h ...` on firmware 3.1.0 | `okctl key load HMAC1 --type hmac` | 3.1.0 refuses HMAC keys over OKSETPRIV ("reserved slot"); it takes them only as YubiKey-style frames on the keyboard interface, as the OnlyKey app sends them |
+| `setkey HMAC1 h ...` on firmware 3.1.0 | `okctl key load HMAC1 --type hmac` (done) | 3.1.0 refuses HMAC keys over OKSETPRIV ("reserved slot"); `set_hmac_key` then writes them as YubiKey-style frames in feature reports on the keyboard interface (`HidTransport::write_feature`), as ykpersonalize does. The OnlyKey app sends only OKSETPRIV, so 3.1.0 refuses it too |
 | `setkey ECCn c ...` | `okctl key load --type curve25519` | `EccKeyType` has no Curve25519 (type 4), and `key list` would need to tell it from Ed25519 |
 | `loadkey FILE` (OpenPGP) | `okctl key load --pgp FILE` | parsing OpenPGP private keys; onlykey-cli uses a Node.js bridge |
 

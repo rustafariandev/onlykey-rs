@@ -460,6 +460,11 @@ impl<T: HidTransport> OnlyKey<T> {
         Ok(())
     }
 
+    /// The transport, for the keyboard interface's feature reports.
+    pub(crate) fn transport_mut(&mut self) -> &mut T {
+        &mut self.transport
+    }
+
     pub(crate) fn timeouts(&self) -> &Timeouts {
         &self.timeouts
     }

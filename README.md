@@ -554,7 +554,7 @@ the details.
 | `okctl config set NAME VALUE` | Change a device setting by name, e.g. `derived-input press`, `idle-timeout 30`, `led-brightness 5`, `web-crypt-policy derived-only`; `okctl config set --help` lists them all with their values. Most need config mode. `backup-key locked` and `wipe-mode full` cannot be undone, so okctl asks first (`-y` skips the question). |
 | `okctl key import --slot SLOT FILE` | Write an OpenSSH private key (ed25519 or nistp256 into ECC1-16, RSA-2048 or RSA-4096 into RSA1-4) into a slot, for signing, so the OnlyKey app is not needed for that. Put the token in config mode first (hold button 6, then enter the PIN). The slot is not checked, so any key already there is replaced: okctl warns and asks first, and `-y` writes without asking. `--label` sets the slot's label. |
 | `okctl key generate SLOT --type TYPE [--bits N] [--sign] [--decrypt] [--backup]` | Have the token generate an ed25519, nistp256, secp256k1, ML-KEM-768 or X-Wing key in an ECC slot (config mode). For `--type rsa` (2048 or `--bits 4096` bits), which the token cannot make, okctl generates the key on the computer, loads it into the RSA slot, prints its public key and keeps no copy. ECC and RSA keys need at least one usage flag; ML-KEM and X-Wing keys print their public key in hex. |
-| `okctl key load SLOT --type TYPE [...] FILE` | Write a raw private key, in hex from FILE or `-` (stdin), into an ECC, RSA or HMAC slot (config mode); never from the command line. RSA keys are the primes p \|\| q. On firmware 3.1.0, HMAC keys can only be written by the OnlyKey app. |
+| `okctl key load SLOT --type TYPE [...] FILE` | Write a raw private key, in hex from FILE or `-` (stdin), into an ECC, RSA or HMAC slot (config mode); never from the command line. RSA keys are the primes p \|\| q. On firmware 3.1.0, HMAC keys (at most 20 bytes) go in as YubiKey-style configuration on the keyboard interface. |
 | `okctl key wipe SLOT` | Erase a slot's key (config mode), then clear its label; asks first, `-y` skips the question. |
 | `okctl key label SLOT TEXT` | Set or (with `""`) clear an RSA or ECC slot's label. |
 | `okctl pin set [--second-profile\|--self-destruct]` | Set the primary PIN (or the second-profile or self-destruct PIN) by typing it twice on the token's buttons; okctl tells you when on the terminal, and the PIN never passes through the computer. The token takes this only when new or wiped, or in config mode. |
@@ -762,7 +762,10 @@ cargo clippy --workspace --all-targets
 `tests/goldens.json` holds vectors recorded from the Python implementation
 (identity hashes, HID frames, challenge digits, `.pub` lines). Its
 management frames come from `tests/record_manage_frames.py`, which drives the
-Python `onlykey` client against a fake device and rewrites them. The end-to-end
+Python `onlykey` client against a fake device and rewrites them. No client
+writes the YubiKey-style HMAC frames firmware 3.1.0 needs, so
+`tests/hmac_frames.json` is built by hand from the firmware by
+`tests/record_hmac_frames.py`. The end-to-end
 tests run the real agent against a fake token that actually signs.
 
 With hardware attached:

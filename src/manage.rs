@@ -33,12 +33,14 @@
 
 use crate::decrypt::KemKind;
 use crate::device::{DeviceError, OnlyKey};
+use crate::hmac_frame;
 use crate::identity::{Curve, EccSlot, IdentityError, RsaSlot, Slot};
 use crate::protocol::{self, CHUNK_SIZE, Opcode, REPORT_SIZE, RSA_LENGTHS, RawPublicKey, Report};
 use crate::transport::HidTransport;
 use std::fmt;
 use std::ops::BitOr;
 use std::str::FromStr;
+use std::time::{Duration, Instant};
 use thiserror::Error;
 use zeroize::Zeroizing;
 
@@ -52,6 +54,12 @@ pub const MAX_FIELD_LEN: usize = REPORT_SIZE - 7 - 4;
 /// Longest HMAC-SHA1 key an HMAC slot holds. HMAC pads a shorter key with
 /// zeros, so the usual 20-byte key gives the same answers padded to 32.
 pub const MAX_HMAC_KEY_LEN: usize = 32;
+/// Longest HMAC-SHA1 key firmware 3.1.0 and later take: they store keys
+/// only as YubiKey-style configuration, which holds 20 bytes. A shorter key
+/// is padded with zeros, which gives the same answers.
+pub const HMAC_FRAME_KEY_LEN: usize = hmac_frame::KEY_LEN;
+/// First firmware that takes HMAC keys only as YubiKey-style configuration.
+const HMAC_FRAME_FIRMWARE: (u32, u32, u32) = (3, 1, 0);
 /// `OKGETLABELS` slot byte that asks for key labels instead of slot labels.
 const KEY_LABELS: u8 = b'k';
 /// Key type byte of an HMAC slot.
@@ -85,6 +93,13 @@ pub enum ManageError {
     GenerateMarker,
     #[error("an empty key cannot be stored")]
     EmptyKey,
+    #[error(
+        "an HMAC key whose first five bytes are zero would wipe the slot on this firmware, \
+         which takes HMAC keys as YubiKey-style configuration"
+    )]
+    HmacKeyLooksLikeWipe,
+    #[error("the OnlyKey did not take the HMAC key; try again once it is idle")]
+    HmacFrameRefused,
     #[error("RSA key material (p || q) is {0} bytes; expected 256 (RSA-2048) or 512 (RSA-4096)")]
     RsaKeyLength(usize),
     /// Only the position is kept: the text is a secret.
@@ -178,6 +193,13 @@ impl HmacSlot {
     /// Slot byte on the wire.
     pub fn device_slot(self) -> u8 {
         131 - self.0
+    }
+
+    /// YubiKey command that configures the slot in a keyboard-interface
+    /// frame: 1 (`SLOT_CONFIG`) stores into 130, HMAC1, and 3
+    /// (`SLOT_CONFIG2`) into 129, HMAC2 (`process_setreport` in `okcore.cpp`).
+    fn config_command(self) -> u8 {
+        2 * self.0 - 1
     }
 }
 
@@ -380,6 +402,23 @@ impl SlotField<'_> {
         };
         Ok(Zeroizing::new(value))
     }
+}
+
+/// `secret` padded to the 20 bytes of a YubiKey-style frame, refused if it
+/// is longer or if the firmware would read it as a wipe: it wipes the slot
+/// when the first five key bytes are zero (`process_setreport`).
+fn hmac_frame_key(secret: &[u8]) -> Result<Zeroizing<[u8; HMAC_FRAME_KEY_LEN]>, ManageError> {
+    check_len(
+        "HMAC key (firmware 3.1.0 and later)",
+        secret.len(),
+        HMAC_FRAME_KEY_LEN,
+    )?;
+    let mut key = Zeroizing::new([0u8; HMAC_FRAME_KEY_LEN]);
+    key[..secret.len()].copy_from_slice(secret);
+    if key[..5].iter().all(|&b| b == 0) {
+        return Err(ManageError::HmacKeyLooksLikeWipe);
+    }
+    Ok(key)
 }
 
 fn check_len(what: &'static str, len: usize, max: usize) -> Result<(), ManageError> {
@@ -919,9 +958,19 @@ impl<T: HidTransport> OnlyKey<T> {
     }
 
     /// Store an HMAC-SHA1 challenge-response key (usually 20 bytes) in
-    /// `slot`. Needs config mode. Firmware 3.1.0 and later refuse this with
-    /// "Error cannot set key in reserved slot (117-132)": they take HMAC keys
-    /// only as YubiKey-style configuration on the keyboard interface.
+    /// `slot`. Needs config mode.
+    ///
+    /// The key goes first as `OKSETPRIV`, which firmware before 3.1.0
+    /// stores. Firmware 3.1.0 refuses that with "Error cannot set key in
+    /// reserved slot (117-132)", and only once it is in config mode, so the
+    /// refusal also shows the token is ready for the second try: the key as
+    /// a YubiKey-style configuration frame (as `ykpersonalize` writes one)
+    /// in feature reports on the keyboard interface, which the transport
+    /// must reach (see [`HidTransport::write_feature`]). That way holds at
+    /// most [`HMAC_FRAME_KEY_LEN`] bytes and cannot store a key whose first
+    /// five bytes are zero (the firmware reads that as a wipe), and the
+    /// firmware also turns off the button press for challenges to the slot
+    /// ([`Setting::HmacNeedsPress`] turns it back on, for both slots).
     pub fn set_hmac_key(&mut self, slot: HmacSlot, secret: &[u8]) -> Result<String, DeviceError> {
         if secret.is_empty() {
             return Err(ManageError::EmptyKey.into());
@@ -930,10 +979,68 @@ impl<T: HidTransport> OnlyKey<T> {
         if secret.starts_with(&GENERATE_MARKER) {
             return Err(ManageError::GenerateMarker.into());
         }
+        // Firmware known to need a frame gets a key the frame cannot hold
+        // refused before anything is sent.
+        let newer = self
+            .firmware_version()
+            .and_then(protocol::firmware_version_numbers)
+            .is_some_and(|v| v >= HMAC_FRAME_FIRMWARE);
+        if newer {
+            hmac_frame_key(secret)?;
+        }
         let report = field_report(Opcode::SetPriv, slot.device_slot(), HMAC_KEY_TYPE, secret)?;
         self.write_reports(&[*report])?;
         let timeout = self.timeouts().sign;
+        match self.await_confirmation(timeout) {
+            Err(DeviceError::Firmware(text)) if text.contains("reserved slot") => {
+                tracing::debug!(%slot, "OKSETPRIV refused; writing the key as a YubiKey frame");
+                self.write_hmac_frame(slot, secret)
+            }
+            other => other,
+        }
+    }
+
+    /// Write `secret` into `slot` as a YubiKey configuration frame on the
+    /// keyboard interface, the way ykpers does: reset the exchange, then
+    /// send each of the ten parts once the write flag is clear, and wait
+    /// for the flag to clear again while the firmware stores the key. The
+    /// firmware then confirms on the command interface, as for
+    /// `OKSETPRIV`.
+    fn write_hmac_frame(&mut self, slot: HmacSlot, secret: &[u8]) -> Result<String, DeviceError> {
+        let key = hmac_frame_key(secret)?;
+        let reports = hmac_frame::hmac_key_reports(slot.config_command(), &key);
+        // Clears a frame half sent earlier, which the firmware would
+        // otherwise complete with this one.
+        self.transport_mut().write_feature(&hmac_frame::RESET)?;
+        self.transport_mut().read_feature()?;
+        let ready = self.timeouts().pubkey;
+        for report in reports.iter() {
+            self.await_write_flag_clear(ready)?;
+            self.transport_mut().write_feature(report)?;
+        }
+        // The first read hands the last part over and sets the flag until
+        // the key is stored; a frame the firmware refuses leaves it set.
+        let stored = self.timeouts().sign;
+        self.await_write_flag_clear(stored)?;
+        let timeout = self.timeouts().pubkey;
         self.await_confirmation(timeout)
+    }
+
+    /// Read the keyboard interface's status until its write flag is clear.
+    fn await_write_flag_clear(&mut self, timeout: Duration) -> Result<(), DeviceError> {
+        let deadline = Instant::now() + timeout;
+        let pause = self.timeouts().poll.min(Duration::from_millis(10));
+        loop {
+            let status = self.transport_mut().read_feature()?;
+            if status[hmac_frame::STATUS_FLAGS] & hmac_frame::WRITE_PENDING == 0 {
+                return Ok(());
+            }
+            if Instant::now() >= deadline {
+                tracing::debug!(status = %hex::encode(status), "write flag stayed set");
+                return Err(ManageError::HmacFrameRefused.into());
+            }
+            std::thread::sleep(pause);
+        }
     }
 
     /// Erase the key in `slot`. Needs config mode.
@@ -950,8 +1057,8 @@ mod tests {
     use super::*;
     use crate::device::Timeouts;
     use crate::protocol::DeviceStatus;
+    use crate::transport::FeatureReport;
     use crate::transport::fake::{ScriptedTransport, Step};
-    use std::time::Duration;
 
     fn goldens() -> serde_json::Value {
         serde_json::from_str(include_str!("../tests/goldens.json")).unwrap()
@@ -1268,6 +1375,184 @@ mod tests {
             Step::Reply(text("Successfully set ECC Key")),
         ]);
         ok.set_hmac_key(HmacSlot::new(1).unwrap(), &secret).unwrap();
+        ok.into_transport().assert_done();
+    }
+
+    fn hmac_goldens() -> serde_json::Value {
+        serde_json::from_str(include_str!("../tests/hmac_frames.json")).unwrap()
+    }
+
+    /// Feature reports built by tests/record_hmac_frames.py.
+    fn hmac_frame_golden(name: &str) -> Vec<FeatureReport> {
+        hmac_goldens()["frames"][name]
+            .as_array()
+            .unwrap_or_else(|| panic!("no golden {name}"))
+            .iter()
+            .map(|f| {
+                hex::decode(f.as_str().unwrap())
+                    .unwrap()
+                    .try_into()
+                    .unwrap()
+            })
+            .collect()
+    }
+
+    fn hmac_golden_key(name: &str) -> Vec<u8> {
+        hex::decode(hmac_goldens()["keys"][name].as_str().unwrap()).unwrap()
+    }
+
+    fn device_on(version: &str, steps: Vec<Step>) -> OnlyKey<ScriptedTransport> {
+        let status = DeviceStatus::Unlocked {
+            version: version.into(),
+        };
+        OnlyKey::from_parts(ScriptedTransport::new(steps), status, fast())
+    }
+
+    /// YubiKey-style status reports: writes completed so far, and the flags.
+    fn yk_status(sequence: u8, flags: u8) -> FeatureReport {
+        [0, 2, 2, 3, sequence, 3, 5, flags]
+    }
+
+    fn setpriv_hmac(slot: u8, secret: &[u8]) -> Report {
+        let mut want = [0u8; 64];
+        want[..7].copy_from_slice(&[0xFF, 0xFF, 0xFF, 0xFF, 0xEF, slot, 9]);
+        want[7..7 + secret.len()].copy_from_slice(secret);
+        want
+    }
+
+    /// The exchange firmware 3.1.0 has for an HMAC key: OKSETPRIV refused
+    /// for the reserved slot, then the frame on the keyboard interface,
+    /// each part sent once the write flag reads clear, and the
+    /// confirmation on the command interface.
+    fn frame_exchange(device_slot: u8, secret: &[u8], golden: &str) -> Vec<Step> {
+        let mut steps = vec![
+            Step::ExpectWrite(setpriv_hmac(device_slot, secret)),
+            Step::Reply(text("Error cannot set key in reserved slot (117-132)")),
+            Step::ExpectFeature(hmac_frame::RESET),
+            Step::FeatureReply(yk_status(3, 0)),
+        ];
+        for (n, part) in hmac_frame_golden(golden).into_iter().enumerate() {
+            // A part due while the flag is set waits for it to clear.
+            if n == 4 {
+                steps.push(Step::FeatureReply(yk_status(3, 0x80)));
+            }
+            steps.push(Step::FeatureReply(yk_status(3, 0)));
+            steps.push(Step::ExpectFeature(part));
+        }
+        steps.extend([
+            Step::FeatureReply(yk_status(3, 0x89)),
+            Step::FeatureReply(yk_status(3, 0x89)),
+            Step::FeatureReply(yk_status(4, 0)),
+            Step::Reply(text("Successfully set ECC Key")),
+        ]);
+        steps
+    }
+
+    #[test]
+    fn hmac_key_goes_as_a_yubikey_frame_on_firmware_310() {
+        for (slot, device_slot, key, golden) in [
+            (1, 130, "key20", "hmac1_key20"),
+            (2, 129, "key20", "hmac2_key20"),
+            (2, 129, "key10", "hmac2_key10"),
+        ] {
+            let secret = hmac_golden_key(key);
+            let mut ok = device_on("v3.1.0-prodc", frame_exchange(device_slot, &secret, golden));
+            let reply = ok.set_hmac_key(HmacSlot::new(slot).unwrap(), &secret);
+            assert_eq!(reply.unwrap(), "Successfully set ECC Key", "{golden}");
+            ok.into_transport().assert_done();
+        }
+    }
+
+    #[test]
+    fn hmac_slots_map_to_yubikey_commands() {
+        // SLOT_CONFIG (1) stores into 130 and SLOT_CONFIG2 (3) into 129.
+        for (slot, command) in [(1, 1), (2, 3)] {
+            let slot = HmacSlot::new(slot).unwrap();
+            assert_eq!(slot.config_command(), command);
+            let golden = hmac_frame_golden(&format!("hmac{}_key20", slot.number()));
+            assert_eq!(golden[9][1], command);
+        }
+    }
+
+    #[test]
+    fn hmac_key_waits_for_config_mode_before_any_frame() {
+        // 3.1.0 checks config mode before the reserved slot, so outside it
+        // no frame is sent: the firmware would take one for a challenge.
+        let secret = hmac_golden_key("key20");
+        let mut ok = device_on(
+            "v3.1.0-prodc",
+            vec![
+                Step::ExpectWrite(setpriv_hmac(130, &secret)),
+                Step::Reply(text("Error not in config mode")),
+            ],
+        );
+        let err = ok.set_hmac_key(HmacSlot::new(1).unwrap(), &secret);
+        assert!(matches!(err, Err(DeviceError::ConfigModeRequired)));
+        ok.into_transport().assert_done();
+    }
+
+    #[test]
+    fn refused_hmac_frame_is_reported() {
+        // A frame failing check_crc leaves the write flag set.
+        let secret = hmac_golden_key("key20");
+        let mut steps = frame_exchange(130, &secret, "hmac1_key20");
+        steps.truncate(steps.len() - 4);
+        steps.extend(std::iter::repeat_n(
+            Step::FeatureReply(yk_status(3, 0x89)),
+            500,
+        ));
+        let mut ok = device_on("v3.1.0-prodc", steps);
+        let err = ok.set_hmac_key(HmacSlot::new(1).unwrap(), &secret);
+        assert!(matches!(
+            err,
+            Err(DeviceError::Manage(ManageError::HmacFrameRefused))
+        ));
+    }
+
+    #[test]
+    fn hmac_keys_a_frame_cannot_hold_are_refused_before_sending() {
+        let mut ok = device_on("v3.1.0-prodc", vec![]);
+        let slot = HmacSlot::new(2).unwrap();
+        assert!(matches!(
+            ok.set_hmac_key(slot, &[1; 21]),
+            Err(DeviceError::Manage(ManageError::TooLong { max: 20, .. }))
+        ));
+        let mut wipe = [7u8; 20];
+        wipe[..5].fill(0);
+        assert!(matches!(
+            ok.set_hmac_key(slot, &wipe),
+            Err(DeviceError::Manage(ManageError::HmacKeyLooksLikeWipe))
+        ));
+        assert!(matches!(
+            ok.set_hmac_key(slot, &[0, 0, 0]),
+            Err(DeviceError::Manage(ManageError::HmacKeyLooksLikeWipe))
+        ));
+        ok.into_transport().assert_done();
+    }
+
+    #[test]
+    fn older_firmware_takes_hmac_keys_over_setpriv() {
+        // Up to 32 bytes, and no frame.
+        let secret = [0x11u8; 32];
+        let mut ok = device_on(
+            "v3.0.4-prodc",
+            vec![
+                Step::ExpectWrite(setpriv_hmac(129, &secret)),
+                Step::Reply(text("Successfully set ECC Key")),
+            ],
+        );
+        ok.set_hmac_key(HmacSlot::new(2).unwrap(), &secret).unwrap();
+        ok.into_transport().assert_done();
+    }
+
+    #[test]
+    fn hmac_wipe_is_okwipepriv_on_firmware_310_too() {
+        // OKWIPEPRIV has no reserved-slot check in 3.1.0.
+        let mut ok = device_on(
+            "v3.1.0-prodc",
+            expect("wipekey_hmac2", "Successfully wiped ECC Key"),
+        );
+        ok.wipe_key("HMAC2".parse().unwrap()).unwrap();
         ok.into_transport().assert_done();
     }
 

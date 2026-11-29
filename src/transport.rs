@@ -26,6 +26,16 @@ pub const COMMAND_INTERFACE: i32 = 2;
 pub const FIDO_USAGE_PAGE: u16 = 0xF1D0;
 /// HID usage of the FIDO/U2F authenticator interface.
 pub const FIDO_USAGE: u16 = 0x01;
+/// USB interface number of the keyboard interface on the original OnlyKey,
+/// which carries the YubiKey-style feature reports.
+pub const KEYBOARD_INTERFACE: i32 = 0;
+/// HID usage page and usage of a keyboard (Generic Desktop, Keyboard).
+const KEYBOARD_USAGE: (u16, u16) = (0x0001, 0x0006);
+/// Size of the keyboard interface's feature report, which has no report ID.
+pub const FEATURE_REPORT_SIZE: usize = 8;
+
+/// One feature report on the keyboard interface.
+pub type FeatureReport = [u8; FEATURE_REPORT_SIZE];
 
 #[cfg(target_os = "linux")]
 const PERMISSION_HINT: &str =
@@ -56,6 +66,12 @@ pub enum TransportError {
     Hid(#[from] HidError),
     #[error("short write: {0} of {REPORT_SIZE} bytes")]
     ShortWrite(usize),
+    #[error("cannot reach the OnlyKey's keyboard interface, which this needs")]
+    NoKeyboardInterface,
+    #[error("several OnlyKeys are attached; unplug all but one for this")]
+    SeveralKeyboardInterfaces,
+    #[error("short feature report: {0} of {FEATURE_REPORT_SIZE} bytes")]
+    ShortFeature(usize),
 }
 
 impl TransportError {
@@ -82,6 +98,21 @@ pub trait HidTransport: Send {
     fn id(&self) -> Option<String> {
         None
     }
+
+    /// Send one feature report to the token's keyboard interface, where the
+    /// firmware takes YubiKey-style configuration. Transports without one
+    /// refuse with [`TransportError::NoKeyboardInterface`].
+    fn write_feature(&mut self, report: &FeatureReport) -> Result<(), TransportError> {
+        let _ = report;
+        Err(TransportError::NoKeyboardInterface)
+    }
+
+    /// Read the keyboard interface's feature report, the YubiKey-style
+    /// status: byte 4 counts completed writes, and byte 7 has bit 0x80 set
+    /// while a write is pending.
+    fn read_feature(&mut self) -> Result<FeatureReport, TransportError> {
+        Err(TransportError::NoKeyboardInterface)
+    }
 }
 
 impl HidTransport for Box<dyn HidTransport> {
@@ -95,6 +126,14 @@ impl HidTransport for Box<dyn HidTransport> {
 
     fn id(&self) -> Option<String> {
         (**self).id()
+    }
+
+    fn write_feature(&mut self, report: &FeatureReport) -> Result<(), TransportError> {
+        (**self).write_feature(report)
+    }
+
+    fn read_feature(&mut self) -> Result<FeatureReport, TransportError> {
+        (**self).read_feature()
     }
 }
 
@@ -160,6 +199,28 @@ fn is_command_interface(info: &DeviceInfo) -> bool {
     classify_info(info) == Some(DeviceKind::OnlyKey)
 }
 
+/// Whether an interface is an original OnlyKey's keyboard, from its USB ids,
+/// serial string, top-level usage and interface number.
+fn is_keyboard(
+    usb_id: (u16, u16),
+    serial: Option<&str>,
+    usage: (u16, u16),
+    interface: i32,
+) -> bool {
+    USB_IDS.contains(&usb_id)
+        && serial == Some(ORIGINAL_SERIAL)
+        && (usage == KEYBOARD_USAGE || (usage == (0, 0) && interface == KEYBOARD_INTERFACE))
+}
+
+fn is_keyboard_interface(info: &DeviceInfo) -> bool {
+    is_keyboard(
+        (info.vendor_id(), info.product_id()),
+        info.serial_number(),
+        (info.usage_page(), info.usage()),
+        info.interface_number(),
+    )
+}
+
 /// Every attached OnlyKey command interface and FIDO authenticator, in path
 /// order. Devices are only enumerated, never opened, so this works without
 /// permission to use them.
@@ -215,6 +276,8 @@ fn is_onlykey_fido(usb_id: (u16, u16), (usage_page, usage): (u16, u16)) -> bool 
 pub struct HidapiTransport {
     device: HidDevice,
     path: String,
+    /// The same token's keyboard interface, opened on first use.
+    keyboard: Option<HidDevice>,
 }
 
 impl HidapiTransport {
@@ -348,11 +411,34 @@ impl HidapiTransport {
         };
         device.set_blocking_mode(true)?;
         tracing::debug!(%path, "opened {label}");
-        Ok(HidapiTransport { device, path })
+        Ok(HidapiTransport {
+            device,
+            path,
+            keyboard: None,
+        })
     }
 
     pub fn path(&self) -> &str {
         &self.path
+    }
+
+    /// The keyboard interface, opened the first time it is needed. Nothing
+    /// enumerated ties it to the command interface already open, so it is
+    /// opened only while a single OnlyKey is attached, never guessed among
+    /// several.
+    fn keyboard(&mut self) -> Result<&HidDevice, TransportError> {
+        if self.keyboard.is_none() {
+            let api = Self::refreshed_api()?;
+            let candidates = Self::candidates(&api, is_keyboard_interface);
+            let info = match candidates.as_slice() {
+                [] => return Err(TransportError::NoKeyboardInterface),
+                [info] => *info,
+                _ => return Err(TransportError::SeveralKeyboardInterfaces),
+            };
+            let opened = Self::open_info(&api, info, "OnlyKey keyboard interface")?;
+            self.keyboard = Some(opened.device);
+        }
+        Ok(self.keyboard.as_ref().expect("opened above"))
     }
 }
 
@@ -387,6 +473,26 @@ impl HidTransport for HidapiTransport {
             Ok(None)
         }
     }
+
+    fn write_feature(&mut self, report: &FeatureReport) -> Result<(), TransportError> {
+        // Report ID 0 first, as for output reports: the keyboard numbers none.
+        let mut buf = [0u8; FEATURE_REPORT_SIZE + 1];
+        buf[1..].copy_from_slice(report);
+        self.keyboard()?.send_feature_report(&buf)?;
+        Ok(())
+    }
+
+    fn read_feature(&mut self) -> Result<FeatureReport, TransportError> {
+        let mut buf = [0u8; FEATURE_REPORT_SIZE + 1];
+        let n = self.keyboard()?.get_feature_report(&mut buf)?;
+        // hidapi counts the report ID, which it leaves in buf[0].
+        if n < buf.len() {
+            return Err(TransportError::ShortFeature(n.saturating_sub(1)));
+        }
+        let mut report = [0u8; FEATURE_REPORT_SIZE];
+        report.copy_from_slice(&buf[1..]);
+        Ok(report)
+    }
 }
 
 /// Test doubles, built only for tests and the `test-util` feature.
@@ -407,6 +513,10 @@ pub mod fake {
         /// The next read returns nothing after this long, as a token
         /// that is busy between replies.
         Pause(Duration),
+        /// The next feature report written must be exactly this one.
+        ExpectFeature(FeatureReport),
+        /// The next feature report read returns this one.
+        FeatureReply(FeatureReport),
     }
 
     /// Replays a script and panics on any deviation from it.
@@ -479,7 +589,32 @@ pub mod fake {
                     std::thread::sleep(pause);
                     Ok(None)
                 }
-                Some(Step::ExpectWrite(_)) | None => Ok(None),
+                Some(Step::ExpectWrite(_) | Step::ExpectFeature(_) | Step::FeatureReply(_))
+                | None => Ok(None),
+            }
+        }
+
+        fn write_feature(&mut self, report: &FeatureReport) -> Result<(), TransportError> {
+            match self.steps.pop_front() {
+                Some(Step::ExpectFeature(expected)) => {
+                    assert_eq!(
+                        hex::encode(report),
+                        hex::encode(expected),
+                        "unexpected feature report written"
+                    );
+                    Ok(())
+                }
+                other => panic!(
+                    "unexpected feature report {}; next step was {other:?}",
+                    hex::encode(report)
+                ),
+            }
+        }
+
+        fn read_feature(&mut self) -> Result<FeatureReport, TransportError> {
+            match self.steps.pop_front() {
+                Some(Step::FeatureReply(report)) => Ok(report),
+                other => panic!("unexpected feature report read; next step was {other:?}"),
             }
         }
     }
@@ -522,6 +657,24 @@ mod tests {
         assert!(is_onlykey_fido(USB_IDS[1], fido));
         assert!(!is_onlykey_fido(USB_IDS[0], command));
         assert!(!is_onlykey_fido((0x1050, 0x0407), fido));
+    }
+
+    #[test]
+    fn keyboard_interface_is_the_original_onlykeys_keyboard() {
+        let serial = Some(ORIGINAL_SERIAL);
+        assert!(is_keyboard(USB_IDS[0], serial, KEYBOARD_USAGE, 0));
+        // Without a usage page the interface number identifies it.
+        assert!(is_keyboard(USB_IDS[1], serial, (0, 0), KEYBOARD_INTERFACE));
+        assert!(!is_keyboard(USB_IDS[0], serial, (0, 0), COMMAND_INTERFACE));
+        assert!(!is_keyboard(USB_IDS[0], serial, (COMMAND_USAGE_PAGE, 1), 0));
+        // Not a DUO's, nor another vendor's keyboard.
+        assert!(!is_keyboard(
+            USB_IDS[0],
+            Some("1000000001"),
+            KEYBOARD_USAGE,
+            0
+        ));
+        assert!(!is_keyboard((0x1050, 0x0407), None, KEYBOARD_USAGE, 0));
     }
 
     #[test]

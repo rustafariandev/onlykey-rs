@@ -5,7 +5,7 @@
 use anyhow::{Context, Result, anyhow, bail};
 use clap::{Args, ValueEnum};
 use onlykey_agent::decrypt::KemKind;
-use onlykey_agent::manage::{EccKeyType, KeySlot, KeyUsage, MAX_HMAC_KEY_LEN};
+use onlykey_agent::manage::{EccKeyType, HMAC_FRAME_KEY_LEN, KeySlot, KeyUsage, MAX_HMAC_KEY_LEN};
 use onlykey_agent::pqc::COMPOSITE_KEY_LEN;
 use onlykey_agent::ssh_key::PrivateKey;
 use onlykey_agent::ssh_key::private::{KeypairData, RsaKeypair};
@@ -354,32 +354,36 @@ pub fn load(args: &LoadArgs) -> Result<ExitCode> {
     let secret = read_hex_key(&args.file)?;
     check_load(args.slot, args.kind, &secret)?;
     let mut device = OnlyKey::open_with_timeouts(Timeouts::default())?;
-    if let KeySlot::Hmac(_) = args.slot {
-        refuse_hmac_on_newer_firmware(device.firmware_version())?;
+    let framed = matches!(args.slot, KeySlot::Hmac(_)) && hmac_goes_framed(&device);
+    if framed && secret.len() > HMAC_FRAME_KEY_LEN {
+        bail!(
+            "the HMAC key is {} bytes; OnlyKey firmware 3.1.0 and later hold at most {HMAC_FRAME_KEY_LEN}",
+            secret.len()
+        );
     }
     confirm_replace(args.slot, args.yes)?;
     println!(
         "{}",
         load_into(&mut device, args.slot, args.kind, usage, &secret)?
     );
+    if framed {
+        eprintln!(
+            "okctl: note: the firmware also stopped asking for a button press on HMAC challenges \
+             to {}; `okctl config set hmac-press on` asks again (for both HMAC slots)",
+            args.slot
+        );
+    }
     Ok(ExitCode::SUCCESS)
 }
 
-/// Firmware 3.1.0 refuses HMAC keys over OKSETPRIV ("Error cannot set key
-/// in reserved slot"): it takes them only as YubiKey-style frames on the
-/// keyboard interface, which okctl does not send.
-fn refuse_hmac_on_newer_firmware(version: Option<&str>) -> Result<()> {
-    let newer = version
+/// Whether the token takes HMAC keys only as YubiKey-style configuration,
+/// as firmware 3.1.0 and later do: that holds at most 20 bytes, and it
+/// turns off the button press for the slot's challenges.
+fn hmac_goes_framed<T: HidTransport>(device: &OnlyKey<T>) -> bool {
+    device
+        .firmware_version()
         .and_then(onlykey_agent::protocol::firmware_version_numbers)
-        .is_some_and(|v| v >= (3, 1, 0));
-    if newer {
-        bail!(
-            "OnlyKey firmware {} takes HMAC keys only the way the OnlyKey app writes them, as \
-             YubiKey-style configuration, which okctl cannot do yet; use the OnlyKey app",
-            version.unwrap_or_default()
-        );
-    }
-    Ok(())
+        .is_some_and(|v| v >= (3, 1, 0))
 }
 
 /// Refuse a key the slot cannot hold, or of the wrong length, before
@@ -773,12 +777,69 @@ mod tests {
     }
 
     #[test]
-    fn hmac_keys_are_refused_up_front_on_firmware_310() {
-        let err = refuse_hmac_on_newer_firmware(Some("v3.1.0-prodc")).unwrap_err();
-        assert!(err.to_string().contains("OnlyKey app"), "{err}");
-        assert!(refuse_hmac_on_newer_firmware(Some("v3.0.4-prodc")).is_ok());
+    fn hmac_keys_go_framed_on_firmware_310() {
+        assert!(hmac_goes_framed(&device(vec![])));
+        let older = OnlyKey::from_parts(
+            ScriptedTransport::new(vec![]),
+            DeviceStatus::Unlocked {
+                version: "v3.0.4-prodc".into(),
+            },
+            Timeouts::default(),
+        );
+        assert!(!hmac_goes_framed(&older));
         // A locked token reports no version; the token then answers itself.
-        assert!(refuse_hmac_on_newer_firmware(None).is_ok());
+        let locked = OnlyKey::from_parts(
+            ScriptedTransport::new(vec![]),
+            DeviceStatus::Locked,
+            Timeouts::default(),
+        );
+        assert!(!hmac_goes_framed(&locked));
+    }
+
+    #[test]
+    fn hmac_load_on_firmware_310_writes_the_yubikey_frame() {
+        // "key20" and "hmac2_key20" in tests/hmac_frames.json.
+        let key: Vec<u8> = (0x40..0x54).collect();
+        let frame = [
+            "0000000000000080",
+            "0000000000000081",
+            "0000505152530082",
+            "0040414243444583",
+            "464748494a4b4c84",
+            "4d4e4f0000000085",
+            "0000000540260086",
+            "00e63b0000000087",
+            "0000000000000088",
+            "0003955600000089",
+        ];
+        let idle = Step::FeatureReply([0, 2, 2, 3, 3, 3, 5, 0]);
+        let mut steps = vec![
+            setpriv(129, 9, &key),
+            Step::Reply(text("Error cannot set key in reserved slot (117-132)")),
+            Step::ExpectFeature([0, 0, 0, 0, 0, 0, 0, 0x8F]),
+            idle.clone(),
+        ];
+        for part in frame {
+            let part = hex::decode(part).unwrap();
+            steps.push(idle.clone());
+            steps.push(Step::ExpectFeature(part.try_into().unwrap()));
+        }
+        steps.extend([
+            Step::FeatureReply([0, 2, 2, 3, 3, 3, 5, 0x89]),
+            Step::FeatureReply([0, 2, 2, 3, 4, 3, 5, 0]),
+            Step::Reply(text("Successfully set ECC Key")),
+        ]);
+        let mut ok = device(steps);
+        let reply = load_into(
+            &mut ok,
+            "HMAC2".parse().unwrap(),
+            KeyType::Hmac,
+            KeyUsage::NONE,
+            &key,
+        )
+        .unwrap();
+        assert_eq!(reply, "Successfully set ECC Key");
+        ok.into_transport().assert_done();
     }
 
     #[test]

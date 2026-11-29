@@ -631,9 +631,15 @@ and restoring them needs the same key, so keep a copy.
 An OpenSSH key file goes in with
 .B key import
 instead.
-Firmware 3.1.0 and later take HMAC keys only the way the OnlyKey app writes
-them, as YubiKey-style configuration, so okctl refuses an HMAC load on such
-firmware.
+Firmware 3.1.0 and later take HMAC keys only as YubiKey-style configuration
+on the token's keyboard interface, which okctl then writes, as
+.B ykpersonalize
+would; this needs a single OnlyKey attached, holds at most 20 bytes, and
+cannot store a key whose first five bytes are zero.
+Such firmware also stops asking for a button press on challenges to that
+slot;
+.B okctl config set hmac\-press on
+asks again, for both HMAC slots.
 .TP
 .BI "key wipe " slot
 Erase the key in
