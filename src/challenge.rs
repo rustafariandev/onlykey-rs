@@ -17,11 +17,33 @@ use std::process::{Command, Stdio};
 use std::sync::Mutex;
 use zeroize::Zeroizing;
 
-/// One signing request that needs the user's confirmation on the device.
+/// What a confirmed request does with the key.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum Operation {
+    #[default]
+    Sign,
+    /// RSA decryption, ECDH or KEM decapsulation ([`crate::decrypt`]).
+    Decrypt,
+}
+
+impl Operation {
+    /// The verb for prompts: `sign` or `decrypt`.
+    pub fn verb(self) -> &'static str {
+        match self {
+            Operation::Sign => "sign",
+            Operation::Decrypt => "decrypt",
+        }
+    }
+}
+
+/// One request that needs the user's confirmation on the device.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Challenge {
     pub digits: [u8; 3],
-    /// Identity whose key is being used, e.g. `ferris@example.com`.
+    /// What the request does.
+    pub operation: Operation,
+    /// Identity whose key is being used, e.g. `ferris@example.com`. Empty
+    /// for a stored key used without one.
     pub identity: String,
     /// Whether the key is derived from the identity or stored in a slot.
     pub source: KeySource,
@@ -42,9 +64,14 @@ impl Challenge {
             .as_deref()
             .map(|s| format!(" ({s})"))
             .unwrap_or_default();
+        let identity = if self.identity.is_empty() {
+            String::new()
+        } else {
+            format!(" as {}", self.identity)
+        };
         printable(&format!(
-            "OnlyKey: enter {a} {b} {c} to sign as {}{slot}{subject}, or press any button if challenge mode is off",
-            self.identity
+            "OnlyKey: enter {a} {b} {c} to {}{identity}{slot}{subject}, or press any button if challenge mode is off",
+            self.operation.verb()
         ))
     }
 }
@@ -582,6 +609,7 @@ mod tests {
     fn message_mentions_digits_identity_and_subject() {
         let c = Challenge {
             digits: [3, 1, 5],
+            operation: Operation::Sign,
             identity: "ferris@example.com".into(),
             source: KeySource::Derived,
             subject: Some("ssh login to host".into()),
@@ -599,6 +627,20 @@ mod tests {
             stored
                 .message()
                 .contains("sign as ferris@example.com with stored key ECC3 (ssh login to host)")
+        );
+        let decrypt = Challenge {
+            operation: Operation::Decrypt,
+            identity: String::new(),
+            source: KeySource::Stored("RSA1".parse().unwrap()),
+            subject: None,
+            digits: [1, 2, 3],
+        };
+        assert!(
+            decrypt
+                .message()
+                .starts_with("OnlyKey: enter 1 2 3 to decrypt with stored key RSA1, or"),
+            "{}",
+            decrypt.message()
         );
     }
 

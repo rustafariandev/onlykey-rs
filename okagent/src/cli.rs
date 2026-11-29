@@ -985,13 +985,15 @@ fn slot_lines<T: HidTransport>(
         .max()
         .unwrap_or(0)
         .max(header.2.len());
+    // Wide enough for `secp256k1`, and wider for an `ml-kem-768` key.
+    let kind_width = rows.iter().map(|r| r.1.len()).max().unwrap_or(0).max(9);
     Ok(std::iter::once(header)
         .chain(rows)
         .flat_map(|(slot, kind, fingerprint, label, public_key)| {
             let line = if view.fingerprint {
-                format!("{slot:<5}  {kind:<9}  {fingerprint:<width$}  {label}")
+                format!("{slot:<5}  {kind:<kind_width$}  {fingerprint:<width$}  {label}")
             } else {
-                format!("{slot:<5}  {kind:<9}  {label}")
+                format!("{slot:<5}  {kind:<kind_width$}  {label}")
             };
             let key_line = public_key
                 .filter(|_| view.public_key)
@@ -1002,11 +1004,13 @@ fn slot_lines<T: HidTransport>(
 }
 
 /// A stored key's type as `slots` shows it (`ed25519`, `nistp256`,
-/// `rsa-2048`, `rsa-4096` or `secp256k1`), and its SSH public key when SSH
+/// `rsa-2048`, `rsa-4096`, `secp256k1`, `ml-kem-768` or `x-wing`), and its SSH public key when SSH
 /// has an algorithm for it.
 fn stored_key_kind(key: &StoredPublicKey) -> Result<(String, Option<PublicKey>)> {
     Ok(match key {
         StoredPublicKey::Secp256k1(_) => ("secp256k1".to_owned(), None),
+        StoredPublicKey::MlKem768(_) => ("ml-kem-768".to_owned(), None),
+        StoredPublicKey::XWing(_) => ("x-wing".to_owned(), None),
         StoredPublicKey::Ssh(raw) => {
             let kind = match raw {
                 RawPublicKey::Ed25519(_) => "ed25519".to_owned(),

@@ -1,5 +1,7 @@
-//! The two device operations the agent needs: fetching a public key and
-//! signing a challenge, plus the connect handshake.
+//! [`OnlyKey`], an open token: the connect handshake and the two operations
+//! the agent needs, fetching a public key and signing. The token's other
+//! requests are methods too, documented in [`crate::manage`],
+//! [`crate::decrypt`], [`crate::setup`] and [`crate::backup`].
 
 use crate::challenge::{Challenge, ChallengeSink};
 use crate::identity::{Curve, EccSlot, KeyKind, KeySpec};
@@ -58,6 +60,21 @@ pub enum DeviceError {
         min: (u32, u32, u32),
         version: String,
     },
+    #[error(
+        "{feature} needs OnlyKey firmware v{}.{}.{} or later; this OnlyKey has {version}",
+        .min.0, .min.1, .min.2
+    )]
+    FirmwareTooOld {
+        feature: &'static str,
+        min: (u32, u32, u32),
+        version: String,
+    },
+    #[error(transparent)]
+    Decrypt(#[from] crate::decrypt::DecryptError),
+    #[error(transparent)]
+    Setup(#[from] crate::setup::SetupError),
+    #[error(transparent)]
+    Backup(#[from] crate::backup::BackupError),
 }
 
 /// How long to wait at each stage. Defaults follow the Python agent; tests
@@ -200,6 +217,31 @@ impl<T: HidTransport> OnlyKey<T> {
         }
     }
 
+    /// Refuse `feature` on firmware older than `min`. A version string that
+    /// cannot be read is let through, as in [`Self::require_derivation`].
+    pub(crate) fn require_firmware(
+        &self,
+        feature: &'static str,
+        min: (u32, u32, u32),
+    ) -> Result<(), DeviceError> {
+        let Some(version) = self.firmware_version() else {
+            return Ok(());
+        };
+        match protocol::firmware_version_numbers(version) {
+            Some(have) if have < min => Err(DeviceError::FirmwareTooOld {
+                feature,
+                min,
+                version: version.to_owned(),
+            }),
+            _ => Ok(()),
+        }
+    }
+
+    /// The longest chunked request this token's firmware accepts.
+    pub(crate) fn max_large_payload(&self) -> usize {
+        protocol::max_large_payload(self.firmware_version())
+    }
+
     /// Ask the device for the public key of `key`: derived from the identity
     /// hash, or read from the stored slot.
     ///
@@ -278,6 +320,7 @@ impl<T: HidTransport> OnlyKey<T> {
         let digits = challenge_digits(&message, &version);
         sink.present(&Challenge {
             digits,
+            operation: crate::challenge::Operation::Sign,
             identity: key.identity.to_string(),
             source: key.source(),
             subject,
@@ -358,6 +401,42 @@ impl<T: HidTransport> OnlyKey<T> {
         }
     }
 
+    /// Read a binary reply of `len` bytes: the first report within
+    /// `timeout`, the rest each within [`Timeouts::gap`]. The firmware sends
+    /// no length, so the tail of the last report (zeros, or bytes left over
+    /// from the report before) is cut off. A firmware error drains whatever
+    /// else is on its way, since some requests are refused once per report.
+    pub(crate) fn await_bytes(
+        &mut self,
+        timeout: Duration,
+        len: usize,
+    ) -> Result<Vec<u8>, DeviceError> {
+        let mut out = Vec::with_capacity(len.next_multiple_of(protocol::REPORT_SIZE));
+        while out.len() < len {
+            let wait = if out.is_empty() {
+                timeout
+            } else {
+                self.timeouts.gap
+            };
+            match self.await_data(wait) {
+                Ok(report) => out.extend_from_slice(&report),
+                Err(e) => {
+                    if !matches!(e, DeviceError::NoResponse(_) | DeviceError::Transport(_)) {
+                        self.drain();
+                    }
+                    return Err(e);
+                }
+            }
+        }
+        out.truncate(len);
+        Ok(out)
+    }
+
+    /// The next reply, whatever it is, within `timeout`.
+    pub(crate) fn next_response(&mut self, timeout: Duration) -> Result<Response, DeviceError> {
+        await_response(&mut self.transport, &self.timeouts, timeout)
+    }
+
     /// Send `reports` in order.
     pub(crate) fn write_reports(&mut self, reports: &[Report]) -> Result<(), DeviceError> {
         for report in reports {
@@ -374,12 +453,25 @@ impl<T: HidTransport> OnlyKey<T> {
     /// "Successfully ..." reply is returned; anything else becomes an error,
     /// after any further replies already on their way are drained so they
     /// cannot be taken for the answer to the next request.
+    pub(crate) fn await_confirmation(&mut self, timeout: Duration) -> Result<String, DeviceError> {
+        let reply = self.await_text(timeout)?;
+        if reply.starts_with("Successfully") {
+            Ok(reply)
+        } else {
+            self.drain();
+            Err(firmware_error(reply))
+        }
+    }
+
+    /// Wait for a text reply and return it, whatever it says, unless it is
+    /// a firmware error: that is returned as an error, after any further
+    /// replies already on their way are drained.
     ///
     /// A stray "unlocked" status report before the reply is skipped: the
     /// firmware answers status requests queued while it was locked (as
     /// while entering config mode) once the PIN is entered, ahead of
     /// anything sent later.
-    pub(crate) fn await_confirmation(&mut self, timeout: Duration) -> Result<String, DeviceError> {
+    pub(crate) fn await_text(&mut self, timeout: Duration) -> Result<String, DeviceError> {
         let deadline = Instant::now() + timeout;
         let reply = loop {
             let left = deadline.saturating_duration_since(Instant::now());
@@ -389,7 +481,11 @@ impl<T: HidTransport> OnlyKey<T> {
             };
             match response {
                 Response::Data(report) => break protocol::report_text(&report),
-                Response::DeviceError(text) => break text,
+                Response::DeviceError(text) => {
+                    tracing::debug!(%text, "firmware error");
+                    self.drain();
+                    return Err(firmware_error(text));
+                }
                 Response::Status(DeviceStatus::Locked) => return Err(DeviceError::Locked),
                 Response::Status(DeviceStatus::Uninitialized) => {
                     return Err(DeviceError::Uninitialized);
@@ -399,13 +495,8 @@ impl<T: HidTransport> OnlyKey<T> {
                 }
             }
         };
-        tracing::debug!(%reply, "management reply");
-        if reply.starts_with("Successfully") {
-            Ok(reply)
-        } else {
-            self.drain();
-            Err(firmware_error(reply))
-        }
+        tracing::debug!(%reply, "text reply");
+        Ok(reply)
     }
 
     /// [`Self::await_confirmation`] for a request answered by several
@@ -449,7 +540,7 @@ impl<T: HidTransport> OnlyKey<T> {
     /// Read and discard replies until the token has been quiet for
     /// [`Timeouts::gap`]. A rejected multi-report request is answered once
     /// per report.
-    fn drain(&mut self) {
+    pub(crate) fn drain(&mut self) {
         for _ in 0..32 {
             match await_response(&mut self.transport, &self.timeouts, self.timeouts.gap) {
                 Ok(response) => tracing::debug!(?response, "discarding queued reply"),
@@ -487,7 +578,7 @@ impl<T: HidTransport> OnlyKey<T> {
     }
 }
 
-fn firmware_error(text: String) -> DeviceError {
+pub(crate) fn firmware_error(text: String) -> DeviceError {
     if text.contains("incorrect challenge") {
         DeviceError::WrongChallenge
     } else if text.starts_with("Timeout") {
@@ -503,7 +594,6 @@ fn firmware_error(text: String) -> DeviceError {
     }
 }
 
-/// Read until a non-filler report arrives or `timeout` elapses.
 /// Send `OKSETTIME` and read the lock state from the reply.
 fn settime<T: HidTransport>(
     transport: &mut T,
@@ -523,6 +613,7 @@ fn settime<T: HidTransport>(
     )
 }
 
+/// Read until a non-filler report arrives or `timeout` elapses.
 fn await_response<T: HidTransport>(
     transport: &mut T,
     timeouts: &Timeouts,

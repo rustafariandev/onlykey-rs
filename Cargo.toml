@@ -38,6 +38,8 @@ signature = "2"
 sha2 = "0.10"
 deunicode = "1"
 hex = "0.4"
+# The base64 of backup files.
+base64ct = { version = "1.8", features = ["alloc"] }
 thiserror = "2"
 tracing = "0.1"
 serde = { version = "1", features = ["derive"], optional = true }

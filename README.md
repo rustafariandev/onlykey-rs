@@ -577,6 +577,12 @@ program and describe each layer. The seams:
   body, for serving over something other than a unix socket.
 - `protocol`, `device` and `keys` are public for callers that need the raw
   key or signature bytes rather than SSH types.
+- `OnlyKey` also covers the rest of the token's raw HID requests: `manage`
+  (labels, slot fields, settings, writing and wiping keys), `decrypt` (RSA
+  decryption, ECDH on P-256, secp256k1 and X25519 with stored or derived
+  keys, ML-KEM-768 and X-Wing decapsulation, each confirmed on the token like
+  a signature), `setup` (setting the PINs) and `backup` (restoring a backup
+  the token made).
 - The `serde` feature derives `Serialize`/`Deserialize` on `Curve`.
 - `ssh_key` is re-exported so `PublicKey` and `Signature` can be named
   without pinning the version yourself.

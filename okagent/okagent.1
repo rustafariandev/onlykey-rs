@@ -430,6 +430,8 @@ Each line then also has the key type
 .RB ( ed25519 ,
 .BR nistp256 ,
 .BR secp256k1 ,
+.BR ml\-kem\-768 ,
+.BR x\-wing ,
 .BR rsa\-2048 ,
 .BR rsa\-4096 ,
 or
@@ -441,7 +443,8 @@ With
 each line also has the SHA256 fingerprint of the slot's public key, after
 the key type
 .RB ( \-
-for an empty slot or a secp256k1 key, which SSH cannot use).
+for an empty slot, or a secp256k1, ML-KEM or X-Wing key, which SSH cannot
+use).
 The fingerprint is the one
 .B ssh\-keygen \-l
 prints for the key okagent serves from that slot with

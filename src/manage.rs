@@ -594,6 +594,29 @@ pub enum StoredPublicKey {
     Ssh(RawPublicKey),
     /// A secp256k1 key, which SSH has no algorithm for: `X || Y`.
     Secp256k1([u8; 64]),
+    /// An ML-KEM-768 key (1184 bytes), for [`crate::decrypt`].
+    MlKem768(Vec<u8>),
+    /// An X-Wing key (1216 bytes), for [`crate::decrypt`].
+    XWing(Vec<u8>),
+}
+
+/// Reports in the reply for an ML-KEM-768 or X-Wing public key.
+const KEM_KEY_REPORTS: usize = crate::decrypt::XWING_PUBLIC_KEY_LEN / REPORT_SIZE;
+
+/// Tell an ML-KEM-768 key from an X-Wing key by the last of its 19
+/// reports. The firmware sends no length: an ML-KEM key ends halfway
+/// through the last report, whose second half then still holds the bytes of
+/// the report before; an X-Wing key fills it with its X25519 key.
+fn kem_public_key(reports: &[Report]) -> StoredPublicKey {
+    let bytes = reports.concat();
+    let [.., before, last] = reports else {
+        unreachable!("called with all {KEM_KEY_REPORTS} reports")
+    };
+    if last[32..] == before[32..] {
+        StoredPublicKey::MlKem768(bytes[..crate::decrypt::MLKEM768_PUBLIC_KEY_LEN].to_vec())
+    } else {
+        StoredPublicKey::XWing(bytes)
+    }
 }
 
 /// Whether a firmware error means the slot holds no key: "Error no ECC
@@ -649,20 +672,37 @@ impl<T: HidTransport> OnlyKey<T> {
                     Err(DeviceError::RsaLength(modulus.len()))
                 }
             }),
-            Slot::Ecc(_) => self.await_data(timeout).map(|report| {
+            Slot::Ecc(_) => self.await_data(timeout).and_then(|report| {
                 match protocol::pubkey_report_curve(&report) {
-                    Curve::Ed25519 => {
-                        StoredPublicKey::Ssh(protocol::parse_pubkey_report(Curve::Ed25519, &report))
-                    }
+                    Curve::Ed25519 => Ok(StoredPublicKey::Ssh(protocol::parse_pubkey_report(
+                        Curve::Ed25519,
+                        &report,
+                    ))),
                     // P-256 and secp256k1 replies look alike; only a point
                     // on P-256 is a P-256 key.
                     Curve::NistP256 => {
                         let mut sec1 = [0x04; 65];
                         sec1[1..].copy_from_slice(&report);
                         if p256::PublicKey::from_sec1_bytes(&sec1).is_ok() {
-                            StoredPublicKey::Ssh(RawPublicKey::NistP256(report))
-                        } else {
-                            StoredPublicKey::Secp256k1(report)
+                            return Ok(StoredPublicKey::Ssh(RawPublicKey::NistP256(report)));
+                        }
+                        // A KEM key's reply goes on for more reports;
+                        // waiting for them costs only this rarer case.
+                        let gap = self.timeouts().gap;
+                        let mut reports = vec![report];
+                        while reports.len() < KEM_KEY_REPORTS {
+                            match self.await_data(gap) {
+                                Ok(next) => reports.push(next),
+                                Err(DeviceError::NoResponse(_)) => break,
+                                Err(e) => return Err(e),
+                            }
+                        }
+                        match reports.len() {
+                            1 => Ok(StoredPublicKey::Secp256k1(report)),
+                            KEM_KEY_REPORTS => Ok(kem_public_key(&reports)),
+                            n => Err(DeviceError::Firmware(format!(
+                                "public key reply of {n} reports is no key the OnlyKey holds"
+                            ))),
                         }
                     }
                 }
@@ -1220,6 +1260,42 @@ mod tests {
             ok.wipe_key("ECC3".parse().unwrap()),
             Err(DeviceError::Firmware(_))
         ));
+        ok.into_transport().assert_done();
+    }
+
+    #[test]
+    fn kem_keys_are_read_whole_and_told_apart() {
+        let request = |slot: u8| Step::ExpectWrite(protocol::getpubkey_report(slot, 0, &[0; 32]));
+        // 19 reports as the firmware sends them: the key in 64-byte windows,
+        // the last one's unwritten tail left from the report before.
+        let replies = |len: usize| -> (Vec<u8>, Vec<Step>) {
+            let key: Vec<u8> = (0..len).map(|i| (i * 7 + 3) as u8).collect();
+            let mut window = [0u8; 64];
+            let steps = key
+                .chunks(64)
+                .map(|chunk| {
+                    window[..chunk.len()].copy_from_slice(chunk);
+                    Step::Reply(window)
+                })
+                .collect();
+            (key, steps)
+        };
+        let (mlkem, mlkem_steps) = replies(crate::decrypt::MLKEM768_PUBLIC_KEY_LEN);
+        let (xwing, xwing_steps) = replies(crate::decrypt::XWING_PUBLIC_KEY_LEN);
+        let mut steps = vec![request(108)];
+        steps.extend(mlkem_steps);
+        steps.push(request(109));
+        steps.extend(xwing_steps);
+        let mut ok = device(steps);
+        let ecc = |n| Slot::Ecc(EccSlot::new(n).unwrap());
+        assert_eq!(
+            ok.stored_public_key(ecc(8)).unwrap(),
+            Some(StoredPublicKey::MlKem768(mlkem))
+        );
+        assert_eq!(
+            ok.stored_public_key(ecc(9)).unwrap(),
+            Some(StoredPublicKey::XWing(xwing))
+        );
         ok.into_transport().assert_done();
     }
 

@@ -827,6 +827,7 @@ name = "onlykey-agent"
 version = "3.0.0"
 dependencies = [
  "aes",
+ "base64ct",
  "cbc",
  "deunicode",
  "ed25519-dalek",

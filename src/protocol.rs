@@ -20,6 +20,9 @@ pub const CHUNK_SIZE: usize = 57;
 /// 14th is answered with "packets received exceeded size limit". Measured
 /// on firmware v3.0.4-prodc and confirmed in `okcore.cpp`.
 pub const MAX_LARGE_PAYLOAD: usize = 13 * CHUNK_SIZE;
+/// The same limit from firmware v3.1.0 on, whose buffer grew to 1120 bytes
+/// to hold an X-Wing ciphertext: 19 full chunks and a final one of 37.
+pub const MAX_LARGE_PAYLOAD_V31: usize = 1120;
 /// Slot number meaning "derive the key from the payload hash", with the
 /// original scheme ([`crate::identity::Derivation::V1`]).
 pub const DERIVED_KEY_SLOT: u8 = 132;
@@ -30,11 +33,18 @@ pub const DERIVED_V2_KEY_SLOT: u8 = 232;
 /// A single HID report.
 pub type Report = [u8; REPORT_SIZE];
 
-/// Request opcodes of the command interface: the three the agent uses, and
-/// the management requests of [`crate::manage`].
+/// Request opcodes of the command interface, the firmware's raw HID
+/// requests. The firmware's `OKPING`, `OKGETRESPONSE`, `OKHMAC` and
+/// `OKWEBAUTHN` only travel inside FIDO requests, so they are not here.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[repr(u8)]
 pub enum Opcode {
+    /// `OKPIN`: set the primary PIN ([`crate::setup`]).
+    Pin = 0xE1,
+    /// `OKPINSD`: set the self-destruct PIN.
+    PinSelfDestruct = 0xE2,
+    /// `OKPINSEC`: set the second profile's PIN.
+    PinSecondProfile = 0xE3,
     SetTime = 0xE4,
     GetLabels = 0xE5,
     SetSlot = 0xE6,
@@ -43,14 +53,19 @@ pub enum Opcode {
     Sign = 0xED,
     WipePriv = 0xEE,
     SetPriv = 0xEF,
+    /// `OKDECRYPT`: RSA decryption, ECDH and KEM decapsulation
+    /// ([`crate::decrypt`]).
+    Decrypt = 0xF0,
+    /// `OKRESTORE`: load a backup ([`crate::backup`]).
+    Restore = 0xF1,
 }
 
 #[derive(Debug, Error, PartialEq, Eq)]
 pub enum ProtocolError {
     #[error("payload of {0} bytes does not fit in a single report")]
     PayloadTooLong(usize),
-    #[error("message of {0} bytes exceeds the device buffer of {MAX_LARGE_PAYLOAD} bytes")]
-    MessageTooLong(usize),
+    #[error("message of {len} bytes exceeds the device buffer of {max} bytes")]
+    MessageTooLong { len: usize, max: usize },
     #[error("message is empty")]
     EmptyMessage,
 }
@@ -113,16 +128,33 @@ pub fn getpubkey_report(slot: u8, tag: u8, identity_hash: &[u8; 32]) -> Report {
 /// Every report except the last carries size `0xFF` ("more follows"). The last
 /// carries its real length, which the firmware requires to be in `1..=57`;
 /// a full final chunk is therefore marked `57`, never `0xFF` and never `0`.
+///
+/// The message may be at most [`MAX_LARGE_PAYLOAD`] bytes, the limit of
+/// every firmware; [`chunk_large_message_up_to`] takes a larger one.
 pub fn chunk_large_message(
     op: Opcode,
     slot: u8,
     message: &[u8],
 ) -> Result<Vec<Report>, ProtocolError> {
+    chunk_large_message_up_to(op, slot, message, MAX_LARGE_PAYLOAD)
+}
+
+/// [`chunk_large_message`] for a message of at most `max` bytes, such as
+/// [`max_large_payload`] for the firmware at hand.
+pub fn chunk_large_message_up_to(
+    op: Opcode,
+    slot: u8,
+    message: &[u8],
+    max: usize,
+) -> Result<Vec<Report>, ProtocolError> {
     if message.is_empty() {
         return Err(ProtocolError::EmptyMessage);
     }
-    if message.len() > MAX_LARGE_PAYLOAD {
-        return Err(ProtocolError::MessageTooLong(message.len()));
+    if message.len() > max {
+        return Err(ProtocolError::MessageTooLong {
+            len: message.len(),
+            max,
+        });
     }
     let chunks: Vec<&[u8]> = message.chunks(CHUNK_SIZE).collect();
     let last = chunks.len() - 1;
@@ -134,6 +166,16 @@ pub fn chunk_large_message(
             encode_report(op, Some(slot), Some(size), chunk)
         })
         .collect()
+}
+
+/// The longest chunked message `firmware_version` accepts:
+/// [`MAX_LARGE_PAYLOAD_V31`] from v3.1.0 on, [`MAX_LARGE_PAYLOAD`] before
+/// that or when the version is unknown.
+pub fn max_large_payload(firmware_version: Option<&str>) -> usize {
+    match firmware_version.and_then(firmware_version_numbers) {
+        Some(version) if version >= (3, 1, 0) => MAX_LARGE_PAYLOAD_V31,
+        _ => MAX_LARGE_PAYLOAD,
+    }
 }
 
 /// The `major.minor.patch` numbers of a firmware version string such as
@@ -200,7 +242,10 @@ pub fn report_text(report: &Report) -> String {
 /// Classify an input report.
 pub fn classify_response(report: &Report) -> Response {
     if let Some(text) = ascii_text(report) {
-        if text.starts_with("Error") || text.starts_with("Timeout") {
+        if text.starts_with("Error")
+            || text.starts_with("Timeout")
+            || text.starts_with("No PIN set")
+        {
             return Response::DeviceError(text.trim().to_owned());
         }
         if text.contains("UNINITIALIZED") {
@@ -412,7 +457,7 @@ mod tests {
         );
         assert_eq!(
             chunk_large_message(Opcode::Sign, 201, &[0; 742]),
-            Err(ProtocolError::MessageTooLong(742))
+            Err(ProtocolError::MessageTooLong { len: 742, max: 741 })
         );
     }
 
@@ -504,5 +549,41 @@ mod tests {
         assert_eq!(pubkey_report_curve(&r), Curve::Ed25519);
         r[40] = 9;
         assert_eq!(pubkey_report_curve(&r), Curve::NistP256);
+    }
+
+    #[test]
+    fn firmware_310_takes_longer_messages() {
+        assert_eq!(max_large_payload(None), MAX_LARGE_PAYLOAD);
+        assert_eq!(max_large_payload(Some("v3.0.4-prodc")), MAX_LARGE_PAYLOAD);
+        assert_eq!(
+            max_large_payload(Some("v3.1.0-prodc")),
+            MAX_LARGE_PAYLOAD_V31
+        );
+        assert_eq!(max_large_payload(Some("garbled")), MAX_LARGE_PAYLOAD);
+        let message = vec![7; MAX_LARGE_PAYLOAD_V31];
+        assert!(chunk_large_message(Opcode::Decrypt, 101, &message).is_err());
+        let reports =
+            chunk_large_message_up_to(Opcode::Decrypt, 101, &message, MAX_LARGE_PAYLOAD_V31)
+                .unwrap();
+        assert_eq!(reports.len(), 20);
+        assert_eq!(reports[19][6], 37);
+        assert_eq!(
+            chunk_large_message_up_to(Opcode::Decrypt, 101, &[0; 1121], MAX_LARGE_PAYLOAD_V31),
+            Err(ProtocolError::MessageTooLong {
+                len: 1121,
+                max: MAX_LARGE_PAYLOAD_V31
+            })
+        );
+    }
+
+    #[test]
+    fn no_pin_set_is_an_error() {
+        let mut r = [0u8; REPORT_SIZE];
+        let text = b"No PIN set, You must set a PIN first";
+        r[..text.len()].copy_from_slice(text);
+        assert_eq!(
+            classify_response(&r),
+            Response::DeviceError("No PIN set, You must set a PIN first".into())
+        );
     }
 }

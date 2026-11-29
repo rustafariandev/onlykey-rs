@@ -53,22 +53,29 @@
 //! - [`manage`]: the rest of the command interface, as used by the Python
 //!   `onlykey-cli`: slot and key labels, button-slot fields, device
 //!   settings, and writing, generating and wiping stored keys.
+//! - [`decrypt`]: RSA decryption, ECDH, and ML-KEM and X-Wing
+//!   decapsulation, each confirmed on the token like a signature.
+//! - [`setup`]: setting the primary, self-destruct and second-profile PINs.
+//! - [`backup`]: restoring a backup the token made.
 //! - [`fido`]: the CTAPHID/CTAP2 client that signs with a FIDO authenticator
 //!   when an `sk-` key is served.
 //!
 //! Any [`HidTransport`] implementation can stand in for the hardware, which is
 //! how okagent's test suite drives the full agent with a fake token.
 
+pub mod backup;
 pub mod challenge;
+pub mod decrypt;
 pub mod device;
 pub mod fido;
 pub mod identity;
 pub mod keys;
 pub mod manage;
 pub mod protocol;
+pub mod setup;
 pub mod transport;
 
-pub use challenge::{Challenge, ChallengeSink, ConfirmRequest};
+pub use challenge::{Challenge, ChallengeSink, ConfirmRequest, Operation};
 pub use device::{DeviceError, OnlyKey, Timeouts, challenge_digits};
 pub use identity::{
     Curve, Derivation, EccSlot, Identity, IdentityError, KeyKind, KeySource, KeySpec, RsaSlot, Slot,
