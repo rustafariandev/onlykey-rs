@@ -1,5 +1,7 @@
 #!/usr/bin/env bash
 # Bump the workspace version, sync packaging metadata, test, commit and tag.
+# If the workspace is already at X.Y.Z (bumped ahead of the release), the
+# bump is skipped and the rest still runs.
 #
 #   packaging/release.sh 0.2.0
 #   packaging/release.sh 0.2.0 --push     # also push the commit and tag
@@ -31,10 +33,6 @@ workspace_version() {
 }
 
 current="$(workspace_version)"
-if [[ "$current" == "$version" ]]; then
-  echo "error: version is already $version" >&2
-  exit 1
-fi
 if [[ -n "$(git status --porcelain)" ]]; then
   echo "error: working tree is dirty; commit or stash first" >&2
   exit 1
@@ -44,24 +42,32 @@ if git rev-parse -q --verify "refs/tags/$tag" >/dev/null; then
   exit 1
 fi
 
-echo "==> Cargo.toml: $current -> $version"
-sed -i -E "s/^version = \"$current\"$/version = \"$version\"/" Cargo.toml
-# The internal path dependency pins the library version explicitly.
-sed -i -E "s/(onlykey-agent = \{ path = \"\.\.\", version = )\"$current\"/\1\"$version\"/" \
-  okagent/Cargo.toml
+if [[ "$current" == "$version" ]]; then
+  echo "==> Cargo.toml: already $version, skipping the bump"
+else
+  echo "==> Cargo.toml: $current -> $version"
+  sed -i -E "s/^version = \"$current\"$/version = \"$version\"/" Cargo.toml
+  # The internal path dependency pins the library version explicitly.
+  sed -i -E "s/(onlykey-agent = \{ path = \"\.\.\", version = )\"$current\"/\1\"$version\"/" \
+    okagent/Cargo.toml
 
-echo "==> Cargo.lock"
-cargo update --workspace --quiet
+  echo "==> Cargo.lock"
+  cargo update --workspace --quiet
+fi
 
 echo "==> packaging/debian/changelog"
-deb_date="$(date -R)"
-{
-  printf 'okagent (%s-1) unstable; urgency=medium\n\n' "$version"
-  printf '  * New upstream release %s.\n\n' "$tag"
-  printf ' -- Rustafarian Dev <rustafarian.dev@gmail.com>  %s\n\n' "$deb_date"
-  cat packaging/debian/changelog
-} > packaging/debian/changelog.new
-mv packaging/debian/changelog.new packaging/debian/changelog
+if head -n1 packaging/debian/changelog | grep -qF "okagent ($version-1)"; then
+  echo "    already has $version-1"
+else
+  deb_date="$(date -R)"
+  {
+    printf 'okagent (%s-1) unstable; urgency=medium\n\n' "$version"
+    printf '  * New upstream release %s.\n\n' "$tag"
+    printf ' -- Rustafarian Dev <rustafarian.dev@gmail.com>  %s\n\n' "$deb_date"
+    cat packaging/debian/changelog
+  } > packaging/debian/changelog.new
+  mv packaging/debian/changelog.new packaging/debian/changelog
+fi
 
 echo "==> packaging/arch/PKGBUILD"
 sed -i -E "s/^pkgver=.*/pkgver=$version/" packaging/arch/PKGBUILD
@@ -69,12 +75,16 @@ sed -i -E "s/^pkgrel=.*/pkgrel=1/" packaging/arch/PKGBUILD
 
 echo "==> packaging/rpm/okagent.spec"
 sed -i -E "s/^Version:.*/Version:        $version/" packaging/rpm/okagent.spec
-spec_date="$(LC_ALL=C date '+%a %b %d %Y')"
-{
-  sed "s|^%changelog$|%changelog\n* $spec_date Rustafarian Dev <rustafarian.dev@gmail.com> - $version-1\n- New upstream release $tag.|" \
-    packaging/rpm/okagent.spec
-} > packaging/rpm/okagent.spec.new
-mv packaging/rpm/okagent.spec.new packaging/rpm/okagent.spec
+if grep -qE "^\* .* - $version-1$" packaging/rpm/okagent.spec; then
+  echo "    changelog already has $version-1"
+else
+  spec_date="$(LC_ALL=C date '+%a %b %d %Y')"
+  {
+    sed "s|^%changelog$|%changelog\n* $spec_date Rustafarian Dev <rustafarian.dev@gmail.com> - $version-1\n- New upstream release $tag.|" \
+      packaging/rpm/okagent.spec
+  } > packaging/rpm/okagent.spec.new
+  mv packaging/rpm/okagent.spec.new packaging/rpm/okagent.spec
+fi
 
 echo "==> okagent/okagent.1"
 sed -i -E "s/^\.TH OKAGENT 1 \"[^\"]*\" \"okagent [^\"]*\"/.TH OKAGENT 1 \"$(date +%F)\" \"okagent $version\"/" \
