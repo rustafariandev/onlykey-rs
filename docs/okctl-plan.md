@@ -5,9 +5,12 @@ follows the Python `onlykey-cli` (onlykey 1.3.1) for what it can do, but
 groups its commands by what they act on instead of copying the flat names.
 Commands move one at a time, each in its own commit with its tests.
 
-Done so far: `okctl status`, `config set`, `slot list / set / wipe`,
-`key list / import / generate / load / wipe / label`, `pin set`, and
-`backup restore / passphrase / verify`. That is all of Phase 1.
+Done so far: all of Phase 1 (`okctl status`, `config set`, `slot list /
+set / wipe`, `key list / import / generate / load / wipe / label`, `pin
+set`, `backup restore / passphrase / verify`), Phase 2 (`okctl fido`, `kem`,
+HMAC keys on 3.1.0, Curve25519 and OpenPGP keys) and Phase 3 (`pqc sign`,
+`fido reset`, `firmware update / verify`). Only the capabilities report is
+left, waiting on firmware that sends it.
 
 ## The command map
 
