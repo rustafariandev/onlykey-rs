@@ -7,7 +7,7 @@ use clap::{Args, CommandFactory, Parser, Subcommand};
 use nix::unistd::{ForkResult, fork, setsid};
 use okagent::agent::{self, Agent, Opener, SkOpener};
 use okagent::agent::{client, sk};
-use onlykey_agent::backup::{Backup, BackupError, BackupKey, RestoreOutcome};
+use onlykey_agent::backup::{Backup, BackupError, BackupKey};
 use onlykey_agent::challenge::{
     AskpassConfirm, AskpassPin, ChainPin, ChallengeSink, CommandNotifier, MultiSink, PinPrompt,
     PinRequest, TtyPin, TtyPrompt, ask_terminal,
@@ -140,8 +140,8 @@ pub enum Cmd {
     /// mode first. Any key already in the slot is replaced.
     Import(ImportArgs),
     /// Restore a backup the OnlyKey typed out onto the OnlyKey. Put the token
-    /// in config mode first; it needs the backup key or passphrase the
-    /// backup was made with.
+    /// in config mode first. It must hold the backup passphrase (set when it
+    /// was set up) or backup key the backup was made with.
     Restore(RestoreArgs),
     /// Print public keys in authorized_keys format.
     Pubkey(PubkeyArgs),
@@ -447,12 +447,6 @@ pub struct RestoreArgs {
     /// text around them is ignored.
     #[arg(value_name = "FILE")]
     pub file: PathBuf,
-
-    /// First load the backup passphrase the backup was made with, asked for
-    /// on the terminal. Without this the token must already hold it, or the
-    /// backup key.
-    #[arg(long)]
-    pub passphrase: bool,
 
     /// Restore without asking for confirmation.
     #[arg(short, long)]
@@ -1254,48 +1248,24 @@ fn restore(ctx: &Context_, args: &RestoreArgs) -> Result<ExitCode> {
              okagent cannot check that it is whole"
         );
     }
-    let passphrase = if args.passphrase {
-        if backup.key() != (BackupKey::Ecc { key_type: 1 }) {
-            bail!(
-                "{shown} was encrypted to {}, not a backup passphrase; load that key onto the \
-                 OnlyKey (with the OnlyKey app) and restore without --passphrase",
-                describe_backup_key(backup.key())
-            );
-        }
-        let Some(passphrase) = ask_terminal("Backup passphrase:", true).filter(|p| !p.is_empty())
-        else {
-            bail!("no backup passphrase entered");
-        };
-        Some(passphrase)
-    } else {
-        None
-    };
     confirm_restore(args.yes)?;
     let mut device = OnlyKey::open_with_timeouts(ctx.timeouts)?;
     let show_progress = std::io::stderr().is_terminal();
-    let outcome = restore_onto(
-        &mut device,
-        &backup,
-        passphrase.as_deref().map(String::as_str),
-        &mut |sent, total| {
-            if show_progress {
-                eprint!("\rokagent: sent {}% of the backup", sent * 100 / total);
-                if sent == total {
-                    eprintln!("; the OnlyKey is restoring it");
-                }
+    let outcome = device.restore_backup(&backup, &mut |sent, total| {
+        if show_progress {
+            eprint!("\rokagent: sent {}% of the backup", sent * 100 / total);
+            if sent == total {
+                eprintln!("; the OnlyKey is restoring it");
             }
-        },
-    );
+        }
+    });
     let outcome = outcome.map_err(|e| {
-        let hint = if matches!(
-            e.downcast_ref(),
-            Some(DeviceError::Backup(BackupError::Partial { .. }))
-        ) {
+        let hint = if matches!(e, DeviceError::Backup(BackupError::Partial { .. })) {
             "; the OnlyKey restarts: remove and reinsert it"
         } else {
             ""
         };
-        e.context(format!("cannot restore {shown}{hint}"))
+        anyhow!(e).context(format!("cannot restore {shown}{hint}"))
     })?;
     println!(
         "Restored {shown}: the OnlyKey wrote {} items",
@@ -1313,7 +1283,8 @@ fn confirm_restore(yes: bool) -> Result<()> {
     eprintln!(
         "okagent: warning: restoring writes everything the backup holds (keys, slots, \
          settings) over what the OnlyKey has now; what the backup does not hold is left. \
-         The OnlyKey must be in config mode."
+         The OnlyKey must be in config mode, and hold the backup passphrase or key it was set \
+         up with."
     );
     if yes {
         return Ok(());
@@ -1335,20 +1306,6 @@ fn describe_backup_key(key: BackupKey) -> String {
         BackupKey::Ecc { key_type: 3 } => "a secp256k1 backup key".into(),
         BackupKey::Ecc { key_type } => format!("an ECC backup key of type {key_type}"),
     }
-}
-
-/// Load `passphrase`, if given, then send `backup` to the token.
-fn restore_onto<T: HidTransport>(
-    device: &mut OnlyKey<T>,
-    backup: &Backup,
-    passphrase: Option<&str>,
-    progress: &mut dyn FnMut(usize, usize),
-) -> Result<RestoreOutcome> {
-    if let Some(passphrase) = passphrase {
-        let reply = device.set_backup_passphrase(passphrase)?;
-        tracing::debug!(%reply, "backup passphrase loaded");
-    }
-    Ok(device.restore_backup(backup, progress)?)
 }
 
 fn pubkey(ctx: &Context_, args: &IdentityArgs) -> Result<ExitCode> {
@@ -3046,7 +3003,6 @@ mod tests {
         use super::*;
         use onlykey_agent::protocol::{Opcode, Report, encode_report};
         use onlykey_agent::transport::fake::{ScriptedTransport, Step};
-        use sha2::{Digest, Sha256};
 
         fn text(s: &str) -> Report {
             let mut r = [0u8; 64];
@@ -3077,17 +3033,10 @@ mod tests {
             Backup::from_bytes(data).unwrap()
         }
 
-        fn passphrase_write(passphrase: &str) -> Step {
-            let key = Sha256::digest(passphrase.as_bytes());
-            Step::ExpectWrite(encode_report(Opcode::SetPriv, Some(131), Some(0xA1), &key).unwrap())
-        }
-
         #[test]
-        fn the_passphrase_is_loaded_before_the_backup_is_sent() {
+        fn a_backup_is_sent_and_its_items_counted() {
             let backup = backup();
             let mut ok = device(vec![
-                passphrase_write("correct horse battery staple"),
-                Step::Reply(text("Successfully set Backup Passphrase")),
                 Step::ExpectWrite(
                     encode_report(Opcode::Restore, Some(30), None, backup.as_bytes()).unwrap(),
                 ),
@@ -3097,13 +3046,9 @@ mod tests {
                 Step::Reply(text("Remove and Reinsert OnlyKey to complete restore")),
             ]);
             let mut progress = Vec::new();
-            let outcome = restore_onto(
-                &mut ok,
-                &backup,
-                Some("correct horse battery staple"),
-                &mut |sent, total| progress.push((sent, total)),
-            )
-            .unwrap();
+            let outcome = ok
+                .restore_backup(&backup, &mut |sent, total| progress.push((sent, total)))
+                .unwrap();
             ok.into_transport().assert_done();
             assert_eq!(outcome.applied.len(), 2);
             assert_eq!(progress, [(30, 30)]);
@@ -3111,12 +3056,14 @@ mod tests {
 
         #[test]
         fn a_token_outside_config_mode_is_reported() {
+            let backup = backup();
             let mut ok = device(vec![
-                passphrase_write("pass"),
+                Step::ExpectWrite(
+                    encode_report(Opcode::Restore, Some(30), None, backup.as_bytes()).unwrap(),
+                ),
                 Step::Reply(text("Error not in config mode")),
             ]);
-            let err = restore_onto(&mut ok, &backup(), Some("pass"), &mut |_, _| {}).unwrap_err();
-            ok.into_transport().assert_done();
+            let err = ok.restore_backup(&backup, &mut |_, _| {}).unwrap_err();
             assert!(err.to_string().contains("config mode"), "{err}");
         }
 
@@ -3130,14 +3077,15 @@ mod tests {
                 describe_backup_key(backup().key()),
                 "a backup passphrase (or an X25519 backup key)"
             );
-            let cli =
-                Cli::try_parse_from(["okagent", "restore", "--passphrase", "-y", "backup.txt"])
-                    .unwrap();
+            let cli = Cli::try_parse_from(["okagent", "restore", "-y", "backup.txt"]).unwrap();
             let Cmd::Restore(args) = cli.command else {
                 panic!("expected restore");
             };
             assert_eq!(args.file, PathBuf::from("backup.txt"));
-            assert!(args.passphrase && args.yes);
+            assert!(args.yes);
+            assert!(
+                Cli::try_parse_from(["okagent", "restore", "--passphrase", "backup.txt"]).is_err()
+            );
             assert!(Cli::try_parse_from(["okagent", "restore"]).is_err());
         }
     }

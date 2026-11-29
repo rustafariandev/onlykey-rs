@@ -32,7 +32,6 @@ okagent \- SSH agent backed by an OnlyKey hardware token
 .SY okagent
 .RI [ options ]
 .B restore
-.RB [ \-\-passphrase ]
 .RB [ \-y ]
 .I file
 .YS
@@ -534,11 +533,9 @@ okagent checks the hash the token puts at the end of the backup and refuses a
 backup that does not match it; a backup from older firmware carries no hash,
 and okagent warns that it cannot check it.
 .IP
-The token decrypts the backup itself, so it must hold the backup key or the
-backup passphrase the backup was made with.
-.B \-\-passphrase
-asks for the passphrase on the terminal and loads it before the restore; it
-applies only to a backup made with a passphrase.
+The token decrypts the backup itself, so it must hold the backup passphrase
+(which is set when the token is set up) or the backup key the backup was made
+with.
 Like
 .BR import ,
 a restore needs config mode (hold button 6 until it flashes red, then enter
