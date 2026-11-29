@@ -5,6 +5,7 @@
 mod backup;
 mod config;
 mod key;
+mod pin;
 mod slot;
 
 use anyhow::Result;
@@ -42,6 +43,9 @@ pub enum Cmd {
     /// The button slots, which type logins and one-time codes.
     #[command(subcommand)]
     Slot(slot::SlotCmd),
+    /// The PINs that unlock the token, typed on its buttons.
+    #[command(subcommand)]
+    Pin(pin::PinCmd),
     /// Print a shell completion script for the given shell.
     Completions {
         /// Shell to generate a completion script for.
@@ -59,6 +63,7 @@ fn main() -> ExitCode {
         Cmd::Config(cmd) => config::run(cmd),
         Cmd::Key(cmd) => key::run(cmd),
         Cmd::Slot(cmd) => slot::run(cmd),
+        Cmd::Pin(cmd) => pin::run(cmd),
         Cmd::Completions { shell } => completions(shell),
     };
     match result {

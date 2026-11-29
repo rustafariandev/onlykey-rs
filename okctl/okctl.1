@@ -88,6 +88,11 @@ okctl \- set up and manage an OnlyKey hardware token
 .I slot text
 .YS
 .SY okctl
+.RI [ options ]
+.B pin set
+.RB [ \-\-second\-profile " | " \-\-self\-destruct ]
+.YS
+.SY okctl
 .B completions
 .I shell
 .YS
@@ -533,6 +538,26 @@ okctl warns and goes ahead only if you answer
 .B \-y
 .RB ( \-\-yes )
 skips the question.
+.TP
+.B pin set \fR[\fB\-\-second\-profile\fR | \fB\-\-self\-destruct\fR]
+Set the primary PIN, or with
+.B \-\-second\-profile
+the PIN that unlocks the second profile, or with
+.B \-\-self\-destruct
+the PIN that wipes the token when entered instead of the primary one.
+The PIN is typed twice on the token's buttons, 7 to 10 digits from 1 to 6,
+and never passes through the computer: okctl asks on the terminal at each
+step and waits for Enter once the PIN is typed (Ctrl\-D cancels, leaving the
+PIN as it was).
+So it needs a terminal.
+.IP
+The token sets PINs only when it is new or wiped, or in config mode (hold
+button 6 until it flashes red, then enter the PIN); otherwise it does not
+answer, and okctl says so.
+On a new token, set the primary PIN first: okctl refuses the others until
+it is.
+If the two entries differ or are not 7 to 10 digits, the token keeps the old
+PIN, and okctl says what went wrong.
 .TP
 .BI "completions " shell
 Print a completion script for

@@ -557,6 +557,7 @@ the details.
 | `okctl key load SLOT --type TYPE [...] FILE` | Write a raw private key, in hex from FILE or `-` (stdin), into an ECC, RSA or HMAC slot (config mode); never from the command line. RSA keys are the primes p \|\| q. On firmware 3.1.0, HMAC keys can only be written by the OnlyKey app. |
 | `okctl key wipe SLOT` | Erase a slot's key (config mode), then clear its label; asks first, `-y` skips the question. |
 | `okctl key label SLOT TEXT` | Set or (with `""`) clear an RSA or ECC slot's label. |
+| `okctl pin set [--second-profile\|--self-destruct]` | Set the primary PIN (or the second-profile or self-destruct PIN) by typing it twice on the token's buttons; okctl tells you when on the terminal, and the PIN never passes through the computer. The token takes this only when new or wiped, or in config mode. |
 | `okctl backup restore FILE` | Restore a backup the OnlyKey typed out (button 1 held for 5 seconds) onto the token, as the OnlyKey app's Restore tab does. Put the token in config mode first. It must hold the backup passphrase (set when the token was set up) or backup key the backup was made with. okctl checks the backup's hash, warns that the restore replaces what the backup holds and asks first (`-y` restores without asking). The token restarts when done: replug it and enter the PIN. |
 
 ## The onlykey-agent library

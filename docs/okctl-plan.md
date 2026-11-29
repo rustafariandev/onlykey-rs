@@ -9,7 +9,7 @@ Done so far: `okctl backup restore` (from `okagent restore`),
 `okctl key import` (from `okagent import`), `okctl status` (from
 `okagent status`), `okctl key list` (from `okagent slots`) and
 `okctl slot list`, `okctl config set` `okctl key generate / load /
-wipe / label` and `okctl slot set / wipe`.
+wipe / label`, `okctl slot set / wipe` and `okctl pin set`.
 
 ## The command map
 
@@ -23,7 +23,7 @@ Only the command line is missing. These can move in any order.
 | onlykey-cli | okctl | Library |
 | --- | --- | --- |
 | `settime`, `fwversion`, `version` | `okctl status` (done) | `OnlyKey::open` (sets the time), `status`, `firmware_version` |
-| `init` | `okctl pin set [--second-profile \| --self-destruct]` | `setup::set_pin`, which takes the PIN on the buttons |
+| `init` | `okctl pin set [--second-profile \| --self-destruct]` (done) | `setup::set_pin`, which takes the PIN on the buttons |
 | `getlabels` | `okctl slot list` (done) | `slot_labels` |
 | `setslot SLOT FIELD VALUE` | `okctl slot set SLOT --label/--url/--username/--password/--totp/--delay1..3/--after-username/...` (done) | `set_slot_field`, `SlotField` |
 | `wipeslot SLOT` | `okctl slot wipe SLOT` (done) | `wipe_slot` |
@@ -90,7 +90,7 @@ Also for Phase 2, found while moving `key load`:
 
 1. Done: `okctl status`, `slot list`, `key list`.
 2. Done: `config set`, `key generate / load / wipe / label`, `slot set / wipe`.
-3. `pin set`, `backup passphrase`, `backup verify`.
+3. `pin set` (done), `backup passphrase`, `backup verify`.
 4. Phase 2, then Phase 3 only on request.
 
 ## Open questions
