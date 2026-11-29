@@ -45,6 +45,7 @@ use crate::device::{DeviceError, OnlyKey, challenge_digits};
 use crate::identity::{Derivation, EccSlot, Identity, KeySource, RsaSlot, Slot};
 use crate::protocol::{self, Opcode, REPORT_SIZE};
 use crate::transport::HidTransport;
+use sha2::{Digest, Sha256};
 use std::fmt;
 use thiserror::Error;
 use zeroize::Zeroizing;
@@ -495,8 +496,7 @@ impl<T: HidTransport> OnlyKey<T> {
             DERIVED_XWING_PAYLOAD_LEN,
         )?;
         self.present(
-            &message,
-            &version,
+            derived_xwing_digits(&message, &version),
             String::new(),
             KeySource::Derived,
             subject,
@@ -536,28 +536,41 @@ impl<T: HidTransport> OnlyKey<T> {
         let version = self.require_unlocked()?.to_owned();
         let max = self.max_large_payload();
         let reports = protocol::chunk_large_message_up_to(Opcode::Decrypt, slot, message, max)?;
-        self.present(message, &version, identity, source, subject, sink);
+        self.present(
+            challenge_digits(message, &version),
+            identity,
+            source,
+            subject,
+            sink,
+        );
         tracing::debug!(slot, len = message.len(), "sending decrypt request");
         self.write_reports(&reports)
     }
 
     fn present(
         &self,
-        message: &[u8],
-        version: &str,
+        digits: [u8; 3],
         identity: String,
         source: KeySource,
         subject: Option<String>,
         sink: &dyn ChallengeSink,
     ) {
         sink.present(&Challenge {
-            digits: challenge_digits(message, version),
+            digits,
             operation: Operation::Decrypt,
             identity,
             source,
             subject,
         });
     }
+}
+
+/// The digits for a derived X-Wing decryption of `request` (label, then
+/// ciphertext). The token hashes the request itself before it raises the
+/// confirmation, and the confirmation hashes that hash, so the digits come
+/// from SHA-256 of SHA-256(`request`), unlike every other request.
+fn derived_xwing_digits(request: &[u8], version: &str) -> [u8; 3] {
+    challenge_digits(&Sha256::digest(request), version)
 }
 
 fn check_kem_ciphertext(kind: KemKind, ciphertext: &[u8]) -> Result<(), DecryptError> {
@@ -577,6 +590,7 @@ mod tests {
     use super::*;
     use crate::challenge::RecordingSink;
     use crate::device::Timeouts;
+    use crate::goldens;
     use crate::protocol::{DeviceStatus, Report};
     use crate::transport::fake::{ScriptedTransport, Step};
     use std::time::Duration;
@@ -861,7 +875,7 @@ mod tests {
         assert_eq!(&secret[..], &data(3)[..32]);
         assert_eq!(
             sink.0.lock().unwrap()[0].digits,
-            challenge_digits(&message, "v3.1.0-prodc")
+            derived_xwing_digits(&message, "v3.1.0-prodc")
         );
     }
 
@@ -915,5 +929,173 @@ mod tests {
             .set_kem_key("ECC10".parse().unwrap(), KemKind::MlKem768, &[0xFF; 32])
             .unwrap_err();
         assert!(matches!(err, DeviceError::Manage(_)), "{err}");
+    }
+
+    // Requests recorded from the Python agent (lib-agent) and age plugin
+    // (onlykey 1.3.1) by tests/record_python_goldens.py.
+
+    fn golden_curve(name: &str) -> (EcdhCurve, &'static str) {
+        match name {
+            "nist256p1" => (EcdhCurve::NistP256, "p256_peer_hex"),
+            "curve25519" => (EcdhCurve::X25519, "x25519_peer_hex"),
+            other => panic!("no curve {other}"),
+        }
+    }
+
+    #[test]
+    fn ecdh_requests_match_the_python_agent() {
+        let g = goldens::load();
+        let inputs = &g["decrypt_inputs"];
+        let identity: Identity = inputs["identity"].as_str().unwrap().parse().unwrap();
+        for case in ["ecdh_derived_v1", "ecdh_derived_v2", "ecdh_stored_ecc5"] {
+            for (curve_name, recorded) in g["decrypt_frames"][case].as_object().unwrap() {
+                let (curve, peer_input) = golden_curve(curve_name);
+                let key = match case {
+                    "ecdh_derived_v1" => {
+                        EcdhKey::derived_with(identity.clone(), curve, Derivation::V1)
+                    }
+                    "ecdh_derived_v2" => {
+                        EcdhKey::derived_with(identity.clone(), curve, Derivation::V2)
+                    }
+                    _ => EcdhKey::Stored {
+                        slot: EccSlot::new(5).unwrap(),
+                        curve,
+                    },
+                };
+                let peer = goldens::bytes(&inputs[peer_input]);
+                let mut steps = goldens::writes(&recorded["writes"]);
+                let mut reply = data(1);
+                reply[curve.secret_len()..].fill(0);
+                steps.push(Step::Reply(reply));
+                let mut ok = device("v3.1.0-prodc", steps);
+                let sink = RecordingSink::default();
+                let secret = ok.ecdh(&key, &peer, None, &sink).unwrap();
+                ok.into_transport().assert_done();
+                assert_eq!(
+                    &secret[..],
+                    &reply[..curve.secret_len()],
+                    "{case} {curve_name}"
+                );
+                assert_eq!(
+                    sink.0.lock().unwrap()[0].digits,
+                    goldens::digits(&recorded["digits"]),
+                    "{case} {curve_name}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn rsa_decryption_matches_the_python_client() {
+        let g = goldens::load();
+        let recorded = &g["decrypt_frames"]["rsa_decrypt_rsa1"];
+        let ciphertext = goldens::bytes(&g["decrypt_inputs"]["rsa_ciphertext_hex"]);
+        let mut steps = goldens::writes(&recorded["writes"]);
+        steps.extend((0..4).map(|i| Step::Reply(data(i))));
+        let mut ok = device("v3.0.4-prodc", steps);
+        let sink = RecordingSink::default();
+        let plain = ok
+            .rsa_decrypt(RsaSlot::new(1).unwrap(), &ciphertext, None, &sink)
+            .unwrap();
+        ok.into_transport().assert_done();
+        assert_eq!(plain.len(), 256);
+        assert_eq!(
+            sink.0.lock().unwrap()[0].digits,
+            goldens::digits(&recorded["digits"])
+        );
+    }
+
+    #[test]
+    fn stored_kem_decapsulation_matches_the_age_plugin() {
+        let g = goldens::load();
+        let inputs = &g["decrypt_inputs"];
+        let cases = [
+            (
+                "xwing_decapsulate_ecc3",
+                3,
+                KemKind::XWing,
+                "xwing_ciphertext_hex",
+            ),
+            (
+                "mlkem_decapsulate_ecc4",
+                4,
+                KemKind::MlKem768,
+                "mlkem_ciphertext_hex",
+            ),
+        ];
+        for (case, slot, kind, ciphertext) in cases {
+            let recorded = &g["decrypt_frames"][case];
+            let ciphertext = goldens::bytes(&inputs[ciphertext]);
+            let mut steps = goldens::writes(&recorded["writes"]);
+            let mut reply = data(9);
+            reply[KEM_SHARED_SECRET_LEN..].fill(0);
+            steps.push(Step::Reply(reply));
+            let mut ok = device("v3.1.0-prodc", steps);
+            let sink = RecordingSink::default();
+            let secret = ok
+                .kem_decapsulate(EccSlot::new(slot).unwrap(), kind, &ciphertext, None, &sink)
+                .unwrap();
+            ok.into_transport().assert_done();
+            assert_eq!(&secret[..], &reply[..KEM_SHARED_SECRET_LEN], "{case}");
+            assert_eq!(
+                sink.0.lock().unwrap()[0].digits,
+                goldens::digits(&recorded["digits"]),
+                "{case}"
+            );
+        }
+    }
+
+    #[test]
+    fn derived_xwing_requests_match_the_age_plugin() {
+        let g = goldens::load();
+        let inputs = &g["decrypt_inputs"];
+        let label: [u8; 32] = goldens::bytes(&inputs["label_tag_hex"]).try_into().unwrap();
+        // The age plugin's label is SHA-256 of its UTF-8 name.
+        let name = inputs["label"].as_str().unwrap();
+        assert_eq!(label, <[u8; 32]>::from(Sha256::digest(name.as_bytes())));
+
+        let recorded = &g["decrypt_frames"]["derived_xwing_public_key"];
+        let mut steps = goldens::writes(&recorded["writes"]);
+        steps.extend((0..19).map(|i| Step::Reply(data(i))));
+        let mut ok = device("v3.1.0-prodc", steps);
+        let key = ok.derived_xwing_public_key(&label).unwrap();
+        ok.into_transport().assert_done();
+        assert_eq!(key.len(), XWING_PUBLIC_KEY_LEN);
+
+        let recorded = &g["decrypt_frames"]["derived_xwing_decapsulate"];
+        let ciphertext = goldens::bytes(&inputs["xwing_ciphertext_hex"]);
+        let mut steps = goldens::writes(&recorded["writes"]);
+        let mut reply = data(5);
+        reply[KEM_SHARED_SECRET_LEN..].fill(0);
+        steps.push(Step::Reply(reply));
+        let mut ok = device("v3.1.0-prodc", steps);
+        let sink = RecordingSink::default();
+        ok.derived_xwing_decapsulate(&label, &ciphertext, None, &sink)
+            .unwrap();
+        ok.into_transport().assert_done();
+        assert_eq!(
+            sink.0.lock().unwrap()[0].digits,
+            goldens::digits(&recorded["digits"])
+        );
+    }
+
+    /// The token confirms a derived X-Wing decryption over
+    /// SHA-256(label || ciphertext), not the request itself.
+    #[test]
+    fn derived_xwing_digits_match_the_age_plugin() {
+        for case in goldens::load()["derived_xwing_challenges"]
+            .as_array()
+            .unwrap()
+        {
+            let request = goldens::bytes(&case["request_hex"]);
+            assert_eq!(
+                derived_xwing_digits(&request, "v3.1.0-prodc"),
+                goldens::digits(&case["digits"])
+            );
+            assert_eq!(
+                derived_xwing_digits(&request, "v3.1.0-prodd"),
+                goldens::digits(&case["digits_duo"])
+            );
+        }
     }
 }

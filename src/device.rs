@@ -113,11 +113,15 @@ impl Default for Timeouts {
 
 /// The three button presses the device expects for `message`.
 ///
-/// The device hashes the whole assembled message and picks bytes 0, 15 and 31.
+/// The device hashes the whole assembled message and picks bytes 0, 15 and
+/// 31, each modulo the number of buttons: 6, but 3 on an OnlyKey DUO, whose
+/// firmware version ends in `d` (`c` on the original OnlyKey).
 pub fn challenge_digits(message: &[u8], firmware_version: &str) -> [u8; 3] {
     let digest = Sha256::digest(message);
     let buttons = if firmware_version == FIVE_BUTTON_FIRMWARE {
         5
+    } else if firmware_version.ends_with('d') {
+        3
     } else {
         6
     };
@@ -707,6 +711,29 @@ mod tests {
         }
     }
 
+    /// onlykey 1.3.1's shared rule, for the original OnlyKey and the DUO.
+    #[test]
+    fn challenge_digits_match_the_python_protocol_module() {
+        for case in crate::goldens::load()["challenge_codes"]
+            .as_array()
+            .unwrap()
+        {
+            let payload = crate::goldens::bytes(&case["payload_hex"]);
+            assert_eq!(
+                challenge_digits(&payload, "v3.1.0-prodc"),
+                crate::goldens::digits(&case["digits"]),
+                "{} bytes",
+                payload.len()
+            );
+            assert_eq!(
+                challenge_digits(&payload, "v3.1.0-prodd"),
+                crate::goldens::digits(&case["digits_duo"]),
+                "{} bytes on a DUO",
+                payload.len()
+            );
+        }
+    }
+
     #[test]
     fn handshake_reads_status_after_settime() {
         let t = ScriptedTransport::new(vec![
@@ -897,6 +924,41 @@ mod tests {
             assert_eq!((got[0], got[1]), (1, slot));
         }
         ok.into_transport().assert_done();
+    }
+
+    /// lib-agent 1.0.9's reports and digits for a derived-v2 Ed25519
+    /// signature.
+    #[test]
+    fn derived_v2_signing_matches_the_python_agent() {
+        let g = crate::goldens::load();
+        for (len, recorded) in g["sign_frames_v2"].as_object().unwrap() {
+            let blob = crate::goldens::bytes(&recorded["blob_hex"]);
+            let mut steps = vec![
+                Step::ExpectWrite(protocol::settime_report(1)),
+                Step::Reply(text("UNLOCKEDv3.1.0-prodc")),
+            ];
+            steps.extend(crate::goldens::writes(&recorded["writes"]));
+            let sig: Report = std::array::from_fn(|i| 0x5A ^ i as u8);
+            steps.push(Step::Reply(sig));
+            let mut ok = OnlyKey::handshake(ScriptedTransport::new(steps), fast(), 1).unwrap();
+            let sink = RecordingSink::default();
+            let got = ok
+                .sign(
+                    &derived_v2(Curve::Ed25519),
+                    &blob,
+                    HashAlg::Sha512,
+                    None,
+                    &sink,
+                )
+                .unwrap();
+            ok.into_transport().assert_done();
+            assert_eq!(got, sig, "{len}-byte blob");
+            assert_eq!(
+                sink.0.lock().unwrap()[0].digits,
+                crate::goldens::digits(&recorded["digits"]),
+                "{len}-byte blob"
+            );
+        }
     }
 
     /// Firmware older than v3.1.0 does not answer slot 232 at all, so a v2

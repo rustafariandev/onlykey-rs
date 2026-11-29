@@ -243,6 +243,7 @@ pub fn report_text(report: &Report) -> String {
 pub fn classify_response(report: &Report) -> Response {
     if let Some(text) = ascii_text(report) {
         if text.starts_with("Error")
+            || text.starts_with("ERROR")
             || text.starts_with("Timeout")
             || text.starts_with("No PIN set")
         {
@@ -326,6 +327,31 @@ mod tests {
 
     fn goldens() -> serde_json::Value {
         serde_json::from_str(include_str!("../tests/goldens.json")).unwrap()
+    }
+
+    /// onlykey 1.3.1 sorts replies into errors, statuses and data. Every
+    /// error is one here too. "No PIN set" is a status there but an error
+    /// here, since nothing else can follow it; "Successfully ..." replies
+    /// are read as text by the requests that expect them.
+    #[test]
+    fn replies_are_classified_like_the_python_protocol_module() {
+        for case in goldens()["responses"].as_array().unwrap() {
+            let text = case["text"].as_str().unwrap();
+            let mut report = [0u8; REPORT_SIZE];
+            report[..text.len()].copy_from_slice(text.as_bytes());
+            let got = classify_response(&report);
+            match case["kind"].as_str().unwrap() {
+                "error" => assert_eq!(got, Response::DeviceError(text.into()), "{text}"),
+                "status" if text.starts_with("No PIN set") => {
+                    assert_eq!(got, Response::DeviceError(text.into()));
+                }
+                "status" if text.starts_with("Successfully") => {
+                    assert_eq!(got, Response::Data(report), "{text}");
+                }
+                "status" => assert!(matches!(got, Response::Status(_)), "{text}: {got:?}"),
+                kind => panic!("unknown kind {kind}"),
+            }
+        }
     }
 
     #[test]

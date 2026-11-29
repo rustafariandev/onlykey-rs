@@ -546,4 +546,31 @@ mod tests {
         ));
         ok.into_transport().assert_done();
     }
+
+    /// A backup parsed and restored as onlykey 1.3.1 does it.
+    #[test]
+    fn restore_matches_the_python_client() {
+        let g = crate::goldens::load();
+        let recorded = &g["restore"];
+        let backup = Backup::parse(recorded["text"].as_str().unwrap()).unwrap();
+        assert_eq!(
+            backup.as_bytes(),
+            &crate::goldens::bytes(&recorded["parsed_hex"])[..]
+        );
+        let mut steps = crate::goldens::writes(&recorded["restore_writes"]);
+        steps.extend([
+            Step::Reply(text("Successfully loaded backup")),
+            Step::Reply(text("Remove and Reinsert OnlyKey to complete restore")),
+        ]);
+        let mut ok = device(steps);
+        ok.restore_backup(&backup, &mut |_, _| {}).unwrap();
+        ok.into_transport().assert_done();
+
+        let mut steps = crate::goldens::writes(&recorded["passphrase_writes"]);
+        steps.push(Step::Reply(text("Successfully set Backup Passphrase")));
+        let mut ok = device(steps);
+        ok.set_backup_passphrase(recorded["passphrase"].as_str().unwrap())
+            .unwrap();
+        ok.into_transport().assert_done();
+    }
 }

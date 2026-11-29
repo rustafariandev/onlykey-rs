@@ -68,6 +68,8 @@ pub mod challenge;
 pub mod decrypt;
 pub mod device;
 pub mod fido;
+#[cfg(test)]
+mod goldens;
 pub mod identity;
 pub mod keys;
 pub mod manage;

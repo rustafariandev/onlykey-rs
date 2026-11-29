@@ -533,4 +533,19 @@ mod tests {
             "Pins { primary: Some(\"<set>\"), second_profile: None, self_destruct: None }"
         );
     }
+
+    /// The bare requests `onlykey-cli init` (onlykey 1.3.1) sends.
+    #[test]
+    fn pin_requests_match_the_python_client() {
+        let g = crate::goldens::load();
+        for (name, kind) in [
+            ("primary", PinKind::Primary),
+            ("second_profile", PinKind::SecondProfile),
+            ("self_destruct", PinKind::SelfDestruct),
+        ] {
+            let want = crate::goldens::reports(&g["pin_frames"][name]);
+            let got = protocol::encode_report(kind.opcode(), None, None, &[]).unwrap();
+            assert_eq!(want, vec![got], "{name}");
+        }
+    }
 }
