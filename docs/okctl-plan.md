@@ -34,8 +34,8 @@ Only the command line is missing. These can move in any order.
 | `setkey ... label` | `okctl key label SLOT TEXT` (done) | `set_key_label` |
 | `idletimeout`, `wipemode`, `keytypespeed`, `ledbrightness`, `keylayout`, `lockbutton`, `hmackeymode`, `sysadminmode`, `touchsense`, `backupkeymode` | `okctl config set NAME VALUE` (done) | `apply_setting`, `Setting` |
 | `touchsense` (challenge modes for PGP, SSH, web derive) | `okctl config set derived-input / stored-input / web-derive-input` (done) | `Setting::DerivedKeyInput`, `StoredKeyInput`, `WebDeriveInput` |
-| `backuppassphrase` | `okctl backup passphrase` | `set_backup_passphrase` |
-| (none; the app's Verify Backup) | `okctl backup verify FILE` | `Backup::parse`, `is_verified`; needs no token |
+| `backuppassphrase` | `okctl backup passphrase` (done) | `set_backup_passphrase` |
+| (none; the app's Verify Backup) | `okctl backup verify FILE` (done) | `Backup::parse`, `is_verified`; needs no token |
 
 ### Phase 2: the library needs a little
 

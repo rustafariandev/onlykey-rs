@@ -26,6 +26,9 @@ ssh-key = { version = "0.6.7", features = ["ed25519", "p256", "rsa", "encryption
 onlykey-agent = { path = "..", version = "3.0.0", features = ["test-util"] }
 rand_core = { version = "0.6", features = ["getrandom"] }
 tempfile = "3"
+# Backup text with its hash, for `backup verify` tests.
+sha2 = "0.10"
+base64ct = { version = "1.8", features = ["alloc"] }
 
 [lints]
 workspace = true

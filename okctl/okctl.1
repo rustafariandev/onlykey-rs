@@ -43,6 +43,18 @@ okctl \- set up and manage an OnlyKey hardware token
 .YS
 .SY okctl
 .RI [ options ]
+.B backup passphrase
+.RB [ \-\-file
+.IR file ]
+.RB [ \-y ]
+.YS
+.SY okctl
+.RI [ options ]
+.B backup verify
+.I file
+.YS
+.SY okctl
+.RI [ options ]
 .B key import
 .B \-\-slot
 .I slot
@@ -367,6 +379,41 @@ When the token has applied the backup it restarts: remove and reinsert it and
 enter the PIN.
 If it reports errors for some items, okctl lists them and exits with an
 error, since part of the backup was not restored.
+.TP
+.B backup passphrase
+Set the backup passphrase: its SHA\-256 hash becomes the token's backup key,
+which encrypts the backups it types out and decrypts them on restore.
+The token takes it in config mode, or right after its first PIN is set.
+okctl asks for the passphrase on the terminal, twice; with
+.B \-\-file
+.I file
+it reads it from
+.I file
+instead, or from standard input if
+.I file
+is
+.BR \- ,
+and drops one trailing newline.
+The passphrase is never taken on the command line.
+Since it is the key that decrypts backups, it must be at least 25
+characters, as the Python client requires.
+.IP
+Setting it replaces the token's backup key, so backups made with the old key
+or passphrase can no longer be restored to this token unless it is set back;
+okctl warns and sets it only if you answer
+.BR y ,
+or without asking with
+.B \-y
+.RB ( \-\-yes ).
+.TP
+.BI "backup verify " file
+Check a backup file offline, as the OnlyKey app's Verify Backup does; no
+token is needed.
+okctl prints the backup's size and the kind of key it was encrypted to, and
+checks the hash the token puts at its end.
+It exits 0 only when the hash matches.
+A backup from older firmware carries no hash, so it cannot be verified and
+okctl exits with an error; a backup whose hash does not match is corrupt.
 .TP
 .BI "key import \-\-slot " "slot file"
 Write the private key in

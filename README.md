@@ -559,6 +559,8 @@ the details.
 | `okctl key label SLOT TEXT` | Set or (with `""`) clear an RSA or ECC slot's label. |
 | `okctl pin set [--second-profile\|--self-destruct]` | Set the primary PIN (or the second-profile or self-destruct PIN) by typing it twice on the token's buttons; okctl tells you when on the terminal, and the PIN never passes through the computer. The token takes this only when new or wiped, or in config mode. |
 | `okctl backup restore FILE` | Restore a backup the OnlyKey typed out (button 1 held for 5 seconds) onto the token, as the OnlyKey app's Restore tab does. Put the token in config mode first. It must hold the backup passphrase (set when the token was set up) or backup key the backup was made with. okctl checks the backup's hash, warns that the restore replaces what the backup holds and asks first (`-y` restores without asking). The token restarts when done: replug it and enter the PIN. |
+| `okctl backup passphrase [--file F]` | Set the backup passphrase, the key that encrypts the token's backups and decrypts them on restore (config mode, or right after the first PIN is set). Asked for twice on the terminal, or read from a file or `-` (stdin), never taken as an argument; at least 25 characters. It replaces the current backup key, so backups made with the old one can no longer be restored to this token: okctl asks first (`-y` skips the question). |
+| `okctl backup verify FILE` | Check a backup offline, without the token: its size, the kind of key it was encrypted to, and its hash. Exits 0 only for a verified backup; one from older firmware has no hash and cannot be verified, and one whose hash does not match is corrupt. |
 
 ## The onlykey-agent library
 

@@ -855,11 +855,13 @@ name = "okctl"
 version = "3.0.0"
 dependencies = [
  "anyhow",
+ "base64ct",
  "clap",
  "clap_complete",
  "hex",
  "onlykey-agent",
  "rand_core",
+ "sha2",
  "ssh-key",
  "tempfile",
  "tracing-subscriber",
