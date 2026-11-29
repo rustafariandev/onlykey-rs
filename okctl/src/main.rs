@@ -124,6 +124,37 @@ fn init_logging(verbose: u8) {
         .init();
 }
 
+/// The contents of `path`, or of standard input for `-`, for a secret
+/// such as a password or key; `what` names it in errors.
+fn read_secret(path: &std::path::Path, what: &str) -> Result<zeroize::Zeroizing<String>> {
+    use std::io::Read;
+    let mut text = zeroize::Zeroizing::new(String::new());
+    if path == std::path::Path::new("-") {
+        std::io::stdin().read_to_string(&mut text).map_err(|e| {
+            anyhow::anyhow!(e).context(format!("cannot read the {what} from standard input"))
+        })?;
+    } else {
+        std::fs::File::open(path)
+            .and_then(|mut f| f.read_to_string(&mut text))
+            .map_err(|e| {
+                anyhow::anyhow!(e)
+                    .context(format!("cannot read the {what} from {}", path.display()))
+            })?;
+    }
+    Ok(text)
+}
+
+/// Drop one trailing newline (`\n` or `\r\n`), as `echo` or an editor
+/// leaves after a secret in a file.
+fn drop_trailing_newline(text: &mut String) {
+    if text.ends_with('\n') {
+        text.pop();
+        if text.ends_with('\r') {
+            text.pop();
+        }
+    }
+}
+
 /// Ask a yes/no question on the terminal; `yes` answers it in advance.
 /// Fails, saying `refused`, unless the answer is yes.
 fn confirm(question: &str, yes: bool, refused: &str) -> Result<()> {

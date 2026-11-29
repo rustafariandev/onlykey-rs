@@ -8,6 +8,12 @@ okctl \- set up and manage an OnlyKey hardware token
 .YS
 .SY okctl
 .RI [ options ]
+.B config set
+.RB [ \-y ]
+.I name value
+.YS
+.SY okctl
+.RI [ options ]
 .B slot list
 .YS
 .SY okctl
@@ -28,30 +34,6 @@ okctl \- set up and manage an OnlyKey hardware token
 .RB [ \-f ]
 .RB [ \-p ]
 .RI [ slot .\|.\|.]
-.YS
-.SY okctl
-.RI [ options ]
-.B config set
-.RB [ \-y ]
-.I name value
-.YS
-.SY okctl
-.RI [ options ]
-.B backup restore
-.RB [ \-y ]
-.I file
-.YS
-.SY okctl
-.RI [ options ]
-.B backup passphrase
-.RB [ \-\-file
-.IR file ]
-.RB [ \-y ]
-.YS
-.SY okctl
-.RI [ options ]
-.B backup verify
-.I file
 .YS
 .SY okctl
 .RI [ options ]
@@ -103,6 +85,24 @@ okctl \- set up and manage an OnlyKey hardware token
 .RI [ options ]
 .B pin set
 .RB [ \-\-second\-profile " | " \-\-self\-destruct ]
+.YS
+.SY okctl
+.RI [ options ]
+.B backup restore
+.RB [ \-y ]
+.I file
+.YS
+.SY okctl
+.RI [ options ]
+.B backup passphrase
+.RB [ \-\-file
+.IR file ]
+.RB [ \-y ]
+.YS
+.SY okctl
+.RI [ options ]
+.B backup verify
+.I file
 .YS
 .SY okctl
 .B completions

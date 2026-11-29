@@ -1,14 +1,13 @@
 //! `okctl slot set / wipe`: what a button slot types.
 
-use anyhow::{Context, Result, anyhow, bail};
+use anyhow::{Result, anyhow, bail};
 use clap::{Args, ValueEnum};
 use onlykey_agent::challenge::ask_terminal;
 use onlykey_agent::manage::{
     ButtonSlot, KeyAfter, MAX_FIELD_LEN, SlotField, TwoFactor, totp_secret_from_base32,
 };
 use onlykey_agent::{HidTransport, OnlyKey, Timeouts};
-use std::io::Read;
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 use std::process::ExitCode;
 use zeroize::Zeroizing;
 
@@ -178,14 +177,8 @@ fn read_secrets(args: &SetArgs) -> Result<Secrets> {
     if args.password {
         secrets.password = Some(ask_password(args.slot)?);
     } else if let Some(path) = &args.password_file {
-        let mut text = read_secret_file(path, "password")?;
-        // One trailing newline, as `echo` or an editor leaves.
-        if text.ends_with('\n') {
-            text.pop();
-            if text.ends_with('\r') {
-                text.pop();
-            }
-        }
+        let mut text = crate::read_secret(path, "password")?;
+        crate::drop_trailing_newline(&mut text);
         secrets.password = Some(text);
     }
     let base32 = if args.totp {
@@ -197,7 +190,7 @@ fn read_secrets(args: &SetArgs) -> Result<Secrets> {
         };
         Some(secret)
     } else if let Some(path) = &args.totp_file {
-        Some(read_secret_file(path, "TOTP secret")?)
+        Some(crate::read_secret(path, "TOTP secret")?)
     } else {
         None
     };
@@ -223,20 +216,6 @@ fn ask_password(slot: ButtonSlot) -> Result<Zeroizing<String>> {
         bail!("the two passwords differ; left slot {slot} as it was");
     }
     Ok(first)
-}
-
-fn read_secret_file(path: &Path, what: &str) -> Result<Zeroizing<String>> {
-    let mut text = Zeroizing::new(String::new());
-    if path == Path::new("-") {
-        std::io::stdin()
-            .read_to_string(&mut text)
-            .with_context(|| format!("cannot read the {what} from standard input"))?;
-    } else {
-        std::fs::File::open(path)
-            .and_then(|mut f| f.read_to_string(&mut text))
-            .with_context(|| format!("cannot read the {what} from {}", path.display()))?;
-    }
-    Ok(text)
 }
 
 /// The fields to write, in the order the slot types them, checked before

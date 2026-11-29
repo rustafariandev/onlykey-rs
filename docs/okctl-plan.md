@@ -5,11 +5,9 @@ follows the Python `onlykey-cli` (onlykey 1.3.1) for what it can do, but
 groups its commands by what they act on instead of copying the flat names.
 Commands move one at a time, each in its own commit with its tests.
 
-Done so far: `okctl backup restore` (from `okagent restore`),
-`okctl key import` (from `okagent import`), `okctl status` (from
-`okagent status`), `okctl key list` (from `okagent slots`) and
-`okctl slot list`, `okctl config set` `okctl key generate / load /
-wipe / label`, `okctl slot set / wipe` and `okctl pin set`.
+Done so far: `okctl status`, `config set`, `slot list / set / wipe`,
+`key list / import / generate / load / wipe / label`, `pin set`, and
+`backup restore / passphrase / verify`. That is all of Phase 1.
 
 ## The command map
 

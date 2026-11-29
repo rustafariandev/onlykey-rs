@@ -5,7 +5,7 @@ use clap::{Args, Subcommand};
 use onlykey_agent::backup::{Backup, BackupError, BackupKey};
 use onlykey_agent::challenge::ask_terminal;
 use onlykey_agent::{DeviceError, HidTransport, OnlyKey, Timeouts};
-use std::io::{IsTerminal, Read};
+use std::io::IsTerminal;
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 use zeroize::Zeroizing;
@@ -167,23 +167,8 @@ fn same_twice(first: Zeroizing<String>, again: &str) -> Result<Zeroizing<String>
 }
 
 fn read_passphrase_file(path: &Path) -> Result<Zeroizing<String>> {
-    let mut text = Zeroizing::new(String::new());
-    if path == Path::new("-") {
-        std::io::stdin()
-            .read_to_string(&mut text)
-            .context("cannot read the passphrase from standard input")?;
-    } else {
-        std::fs::File::open(path)
-            .and_then(|mut f| f.read_to_string(&mut text))
-            .with_context(|| format!("cannot read the passphrase from {}", path.display()))?;
-    }
-    // One trailing newline, as `echo` or an editor leaves.
-    if text.ends_with('\n') {
-        text.pop();
-        if text.ends_with('\r') {
-            text.pop();
-        }
-    }
+    let mut text = crate::read_secret(path, "passphrase")?;
+    crate::drop_trailing_newline(&mut text);
     Ok(text)
 }
 

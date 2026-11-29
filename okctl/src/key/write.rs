@@ -9,7 +9,6 @@ use onlykey_agent::manage::{EccKeyType, KeySlot, KeyUsage, MAX_HMAC_KEY_LEN};
 use onlykey_agent::ssh_key::PrivateKey;
 use onlykey_agent::ssh_key::private::{KeypairData, RsaKeypair};
 use onlykey_agent::{HidTransport, OnlyKey, RsaSlot, Slot, Timeouts};
-use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 use zeroize::Zeroizing;
@@ -422,17 +421,8 @@ fn load_into<T: HidTransport>(
 
 /// The key in `path` (`-` for stdin), hex with whitespace ignored.
 fn read_hex_key(path: &Path) -> Result<Zeroizing<Vec<u8>>> {
-    let mut text = Zeroizing::new(String::new());
     let shown = path.display();
-    if path == Path::new("-") {
-        std::io::stdin()
-            .read_to_string(&mut text)
-            .context("cannot read the key from standard input")?;
-    } else {
-        std::fs::File::open(path)
-            .and_then(|mut f| f.read_to_string(&mut text))
-            .with_context(|| format!("cannot read {shown}"))?;
-    }
+    let text = crate::read_secret(path, "key")?;
     let digits: Zeroizing<String> =
         Zeroizing::new(text.chars().filter(|c| !c.is_whitespace()).collect());
     if digits.is_empty() {
