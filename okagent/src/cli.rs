@@ -15,7 +15,9 @@ use onlykey_agent::device::{OnlyKey, Timeouts};
 use onlykey_agent::fido::credman;
 use onlykey_agent::fido::ctaphid::CtapHid;
 use onlykey_agent::fido::pin;
-use onlykey_agent::identity::{Curve, EccSlot, Identity, KeyKind, KeySpec, RsaSlot, Slot};
+use onlykey_agent::identity::{
+    Curve, Derivation, EccSlot, Identity, KeyKind, KeySpec, RsaSlot, Slot,
+};
 use onlykey_agent::manage::{EccKeyType, KeyUsage, StoredPublicKey};
 use onlykey_agent::protocol::{DeviceStatus, RSA_LENGTHS, RawPublicKey};
 use onlykey_agent::ssh_key::HashAlg;
@@ -76,6 +78,12 @@ pub struct KeyArgs {
     /// identities given on the command line, instead of deriving one.
     #[arg(long, value_name = "SLOT")]
     pub slot: Option<Slot>,
+
+    /// Key derivation for identities given on the command line: v1 (the
+    /// default) or v2, the HKDF scheme of firmware v3.1.0 and later. The two
+    /// give different keys for the same identity.
+    #[arg(long, value_name = "VERSION", conflicts_with = "slot")]
+    pub derivation: Option<Derivation>,
 }
 
 /// Which FIDO security key signs for `sk-` keys, and how its PIN is asked.
@@ -442,6 +450,8 @@ struct Context_ {
     curve_given: bool,
     /// Applies to identities on the command line only.
     slot: Option<Slot>,
+    /// Derivation scheme for derived keys on the command line.
+    derivation: Derivation,
     sink: Arc<dyn ChallengeSink>,
     timeouts: Timeouts,
     /// Optional FIDO device path for `sk-` keys.
@@ -456,7 +466,7 @@ struct Context_ {
 impl Context_ {
     fn key(&self, identity: &str) -> Result<KeySpec> {
         let kind = match self.slot {
-            None => KeyKind::Derived(self.curve),
+            None => KeyKind::Derived(self.curve, self.derivation),
             Some(Slot::Ecc(slot)) => KeyKind::StoredEcc {
                 slot,
                 curve: self.curve,
@@ -491,7 +501,7 @@ impl Context_ {
         let mut entries = if !args.identity.is_empty() {
             named(&args.identity)?
         } else {
-            let mut found = self.config.entries(self.curve)?;
+            let mut found = self.config.entries(self.curve, self.derivation)?;
             if found.is_empty() {
                 found = entries_from_keys(preloaded);
             }
@@ -717,6 +727,7 @@ impl Cmd {
 /// Resolve the command's options against the config file and defaults.
 fn context(config: Config, key: &KeyArgs, opts: &AgentArgs) -> Result<Context_> {
     let curve = key.curve.or(config.curve).unwrap_or_default();
+    let derivation = key.derivation.or(config.derivation).unwrap_or_default();
     let mut sinks: Vec<Box<dyn ChallengeSink>> = vec![Box::new(TtyPrompt)];
     if let Some(cmd) = opts
         .notify_command
@@ -754,6 +765,7 @@ fn context(config: Config, key: &KeyArgs, opts: &AgentArgs) -> Result<Context_> 
         curve,
         curve_given: key.curve.is_some(),
         slot: key.slot,
+        derivation,
         sink: Arc::new(MultiSink(sinks)),
         timeouts: Timeouts::default(),
         fido_device,
@@ -2238,6 +2250,7 @@ mod tests {
             curve: Curve::default(),
             curve_given: false,
             slot: None,
+            derivation: Derivation::V1,
             sink: Arc::new(TtyPrompt),
             timeouts: Timeouts::default(),
             fido_device: None,

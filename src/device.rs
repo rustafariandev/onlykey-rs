@@ -49,6 +49,15 @@ pub enum DeviceError {
     Manage(#[from] crate::manage::ManageError),
     #[error("OnlyKey must be in config mode for this; put it in config mode and try again")]
     ConfigModeRequired,
+    #[error(
+        "{derivation} key derivation needs OnlyKey firmware v{}.{}.{} or later; this OnlyKey has {version}",
+        .min.0, .min.1, .min.2
+    )]
+    DerivationUnsupported {
+        derivation: crate::identity::Derivation,
+        min: (u32, u32, u32),
+        version: String,
+    },
 }
 
 /// How long to wait at each stage. Defaults follow the Python agent; tests
@@ -178,6 +187,27 @@ impl<T: HidTransport> OnlyKey<T> {
         }
     }
 
+    /// Refuse a key whose derivation scheme the firmware lacks: it would not
+    /// answer the request at all. A version string that cannot be read is
+    /// let through, so an unexpected format never locks a key out.
+    fn require_derivation(&self, key: &KeySpec) -> Result<(), DeviceError> {
+        let Some(derivation) = key.kind.derivation() else {
+            return Ok(());
+        };
+        let (Some(min), Some(version)) = (derivation.min_firmware(), self.firmware_version())
+        else {
+            return Ok(());
+        };
+        match protocol::firmware_version_numbers(version) {
+            Some(have) if have < min => Err(DeviceError::DerivationUnsupported {
+                derivation,
+                min,
+                version: version.to_owned(),
+            }),
+            _ => Ok(()),
+        }
+    }
+
     /// Ask the device for the public key of `key`: derived from the identity
     /// hash, or read from the stored slot.
     ///
@@ -188,6 +218,7 @@ impl<T: HidTransport> OnlyKey<T> {
     /// 512 bytes) is whatever the slot holds.
     pub fn public_key(&mut self, key: &KeySpec) -> Result<RawPublicKey, DeviceError> {
         self.require_unlocked()?;
+        self.require_derivation(key)?;
         let hash = key.identity.derivation_hash();
         tracing::debug!(identity = %key.identity, key = %key.kind, hash = %hex::encode(hash), "requesting public key");
         self.transport.write_report(&protocol::getpubkey_report(
@@ -215,7 +246,7 @@ impl<T: HidTransport> OnlyKey<T> {
                 }
                 Ok(protocol::parse_pubkey_report(curve, &report))
             }
-            KeyKind::Derived(curve) => {
+            KeyKind::Derived(curve, _) => {
                 let report = self.await_data(self.timeouts.pubkey)?;
                 if curve == Curve::Ed25519 && report[32..].iter().any(|&b| b != 0) {
                     tracing::debug!("public key report carries non-zero tail bytes");
@@ -240,6 +271,7 @@ impl<T: HidTransport> OnlyKey<T> {
         sink: &dyn ChallengeSink,
     ) -> Result<Vec<u8>, DeviceError> {
         let version = self.require_unlocked()?.to_owned();
+        self.require_derivation(key)?;
         if let Some(max) = key.max_blob_len()
             && blob.len() > max
         {
@@ -702,6 +734,84 @@ mod tests {
         assert_eq!(shown[0].digits, challenge_digits(&message, "v3.0.4-prodc"));
         assert_eq!(shown[0].identity, "ferris@example.com");
         assert_eq!(shown[0].source, KeySource::Derived);
+        ok.into_transport().assert_done();
+    }
+
+    fn derived_v2(curve: Curve) -> KeySpec {
+        KeySpec::derived_with(
+            "ferris@example.com".parse().unwrap(),
+            curve,
+            crate::identity::Derivation::V2,
+        )
+    }
+
+    /// A v2 key is asked for with slot 232 and signed with 220 plus the
+    /// key type: 221 for ed25519, 222 for P-256.
+    #[test]
+    fn derived_v2_uses_its_own_slots() {
+        let id: Identity = "ferris@example.com".parse().unwrap();
+        let p256_report: Report = std::array::from_fn(|i| 0x37 ^ i as u8);
+        let blob = vec![7u8; 100];
+        let mut ed_message = blob.clone();
+        ed_message.extend_from_slice(&id.derivation_hash());
+        let mut p256_message = sha2::Sha256::digest(&blob).to_vec();
+        p256_message.extend_from_slice(&id.derivation_hash());
+        let mut steps = vec![
+            Step::ExpectWrite(protocol::settime_report(1)),
+            Step::Reply(text("UNLOCKEDv3.1.0-prodc")),
+            Step::ExpectWrite(protocol::getpubkey_report(232, 0x02, &id.derivation_hash())),
+            Step::Reply(p256_report),
+        ];
+        for (slot, message) in [(221, &ed_message), (222, &p256_message)] {
+            let chunks = protocol::chunk_large_message(Opcode::Sign, slot, message).unwrap();
+            steps.extend(chunks.iter().map(|c| Step::ExpectWrite(*c)));
+            let mut sig = [slot; 64];
+            sig[0] = 1;
+            steps.push(Step::Reply(sig));
+        }
+        let mut ok = OnlyKey::handshake(ScriptedTransport::new(steps), fast(), 1).unwrap();
+        assert_eq!(
+            ok.public_key(&derived_v2(Curve::NistP256)).unwrap(),
+            RawPublicKey::NistP256(p256_report)
+        );
+        let sink = RecordingSink::default();
+        for (curve, slot) in [(Curve::Ed25519, 221), (Curve::NistP256, 222)] {
+            let got = ok
+                .sign(&derived_v2(curve), &blob, HashAlg::Sha512, None, &sink)
+                .unwrap();
+            assert_eq!((got[0], got[1]), (1, slot));
+        }
+        ok.into_transport().assert_done();
+    }
+
+    /// Firmware older than v3.1.0 does not answer slot 232 at all, so a v2
+    /// key is refused before anything is sent.
+    #[test]
+    fn derived_v2_is_refused_on_older_firmware() {
+        let t = ScriptedTransport::new(vec![
+            Step::ExpectWrite(protocol::settime_report(1)),
+            Step::Reply(text("UNLOCKEDv3.0.4-prodc")),
+        ]);
+        let mut ok = OnlyKey::handshake(t, fast(), 1).unwrap();
+        let err = ok.public_key(&derived_v2(Curve::Ed25519)).unwrap_err();
+        assert!(
+            matches!(err, DeviceError::DerivationUnsupported { .. }),
+            "{err}"
+        );
+        assert_eq!(
+            err.to_string(),
+            "v2 key derivation needs OnlyKey firmware v3.1.0 or later; this OnlyKey has v3.0.4-prodc"
+        );
+        assert!(matches!(
+            ok.sign(
+                &derived_v2(Curve::Ed25519),
+                b"x",
+                HashAlg::Sha512,
+                None,
+                &RecordingSink::default()
+            ),
+            Err(DeviceError::DerivationUnsupported { .. })
+        ));
         ok.into_transport().assert_done();
     }
 

@@ -162,6 +162,21 @@ configuration key.
 The identity then only labels the key; it is not involved in signing.
 RSA keys exist only as stored keys.
 .PP
+Firmware v3.1.0 adds a second way to derive keys, HKDF-SHA256 in place of
+the original SHA-256, selected with
+.B \-\-derivation v2
+or the
+.B derivation
+configuration key.
+It gives a different key for the same identity, so existing
+.I authorized_keys
+entries need the new public key; the original scheme,
+.BR v1 ,
+stays the default.
+The Python agent's
+.B \-\-skey derived\-v2
+derives the same v2 keys.
+.PP
 An identity has the form
 .RI [ user @] host .
 A
@@ -214,7 +229,7 @@ is either a bare
 .RI [ user @] host
 for a derived ed25519 key, or a full key label as printed by
 .BR "pubkey" :
-.BI <ssh:// identity | curve [| slot ]>.
+.BI <ssh:// identity | curve [| slot \fR|\fP v2 ]>.
 The key is read from the OnlyKey when it is added, so an absent or locked
 device, an empty slot or an unparsable
 .I provider
@@ -513,7 +528,12 @@ A stored key's comment has the slot as a third field,
 .BI <ssh:// identity | curve | ECC n >
 or
 .BI <ssh:// identity |rsa|RSA n >,
-so that a derived and a stored key for the same identity can be told apart.
+and a key derived with
+.B \-\-derivation v2
+has
+.BI <ssh:// identity | curve |v2>,
+so that keys for the same identity can always be told apart.
+(The Python agent gives v2 keys the plain v1 comment.)
 .TP
 .BI completions " " shell
 Print a completion script for
@@ -740,6 +760,19 @@ This option applies only to identities on the command line; configuration
 entries carry their own
 .B slot
 key.
+.TP
+.BI \-\-derivation " version"
+How the token derives keys for the identities given on the command line:
+.B v1
+(the default), the scheme every firmware has, or
+.BR v2 ,
+the HKDF scheme of firmware v3.1.0 and later.
+The two give different keys for the same identity.
+With older firmware a
+.B v2
+key is refused with an error naming the firmware version.
+It cannot be combined with
+.BR \-\-slot .
 .PP
 The
 .BR run ", " shell ", " serve ", " ssh ", " mosh " and " ssh-copy-id
@@ -1038,6 +1071,16 @@ Command-line options override the corresponding keys.
 Default curve; see
 .BR \-\-curve .
 .TP
+.BI derivation " = \(dq" version \(dq
+Default key derivation,
+.B \(dqv1\(dq
+or
+.BR \(dqv2\(dq ;
+see
+.BR \-\-derivation .
+It applies to identities on the command line and in this file, but not to
+stored keys.
+.TP
 .BI notify-command " = \(dq" command \(dq
 See
 .BR \-\-notify\-command .
@@ -1097,9 +1140,19 @@ the number
 or
 .BR \(dqRSA1\(dq )
 that uses the stored key in that slot instead of a derived one; see
-.BR \-\-slot .
+.BR \-\-slot ,
+and an optional
+.B derivation
+key
+.RB ( \(dqv1\(dq
+or
+.BR \(dqv2\(dq )
+for a derived key; see
+.BR \-\-derivation .
 An RSA slot entry must not have a
 .B curve
+key, and no slot entry may have a
+.B derivation
 key.
 .PP
 Example:
@@ -1122,6 +1175,10 @@ name = "ferris@example.com"
 [[identity]]
 name = "git@github.com"
 curve = "nistp256"
+
+[[identity]]
+name = "ferris@new.example.com"
+derivation = "v2"
 
 [[identity]]
 name = "ferris@legacy.example.com"

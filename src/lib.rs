@@ -71,7 +71,7 @@ pub mod transport;
 pub use challenge::{Challenge, ChallengeSink, ConfirmRequest};
 pub use device::{DeviceError, OnlyKey, Timeouts, challenge_digits};
 pub use identity::{
-    Curve, EccSlot, Identity, IdentityError, KeyKind, KeySource, KeySpec, RsaSlot, Slot,
+    Curve, Derivation, EccSlot, Identity, IdentityError, KeyKind, KeySource, KeySpec, RsaSlot, Slot,
 };
 pub use protocol::{DeviceStatus, RawPublicKey};
 pub use transport::{HidTransport, TransportError};

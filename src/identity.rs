@@ -9,7 +9,7 @@
 //! into one of the token's 16 ECC slots or 4 RSA slots with the OnlyKey app. A
 //! [`KeySpec`] holds the identity and a [`KeyKind`] saying which.
 
-use crate::protocol::DERIVED_KEY_SLOT;
+use crate::protocol::{DERIVED_KEY_SLOT, DERIVED_V2_KEY_SLOT};
 use sha2::{Digest, Sha256};
 use ssh_key::{Algorithm, EcdsaCurve, HashAlg};
 use std::fmt;
@@ -38,14 +38,6 @@ impl Curve {
         match self {
             Curve::Ed25519 => 0x01,
             Curve::NistP256 => 0x02,
-        }
-    }
-
-    /// Slot number used in an `OKSIGN` request for a derived key.
-    pub fn sign_slot(self) -> u8 {
-        match self {
-            Curve::Ed25519 => 201,
-            Curve::NistP256 => 202,
         }
     }
 
@@ -80,17 +72,91 @@ impl FromStr for Curve {
     }
 }
 
+/// How the token derives a key from the identity hash. Both start from the
+/// same per-device secret (slot 132), and they give different keys for the
+/// same identity.
+///
+/// - `V1`, the default: `SHA-256(secret || hash)`. Every firmware has it,
+///   and the Python agent uses it unless told otherwise.
+/// - `V2`: `HKDF-SHA256(salt = 0x20 || hash, ikm = secret,
+///   info = "onlykey/agent/v2")`. It needs firmware v3.1.0 or later; the
+///   Python agent selects it with `--skey derived-v2`.
+///
+/// The host picks the scheme per request, by the slot byte it sends, so a
+/// token answers for both.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+pub enum Derivation {
+    #[default]
+    #[cfg_attr(feature = "serde", serde(rename = "v1"))]
+    V1,
+    #[cfg_attr(feature = "serde", serde(rename = "v2"))]
+    V2,
+}
+
+impl Derivation {
+    /// Slot byte of the `OKGETPUBKEY` request.
+    pub fn pubkey_slot(self) -> u8 {
+        match self {
+            Derivation::V1 => DERIVED_KEY_SLOT,
+            Derivation::V2 => DERIVED_V2_KEY_SLOT,
+        }
+    }
+
+    /// Slot byte of the `OKSIGN` request for a key on `curve`: 200 or 220
+    /// plus the curve's key type.
+    pub fn sign_slot(self, curve: Curve) -> u8 {
+        let base = match self {
+            Derivation::V1 => 200,
+            Derivation::V2 => 220,
+        };
+        base + curve.derivation_tag()
+    }
+
+    /// The oldest firmware that has this scheme, as (major, minor, patch).
+    pub fn min_firmware(self) -> Option<(u32, u32, u32)> {
+        match self {
+            Derivation::V1 => None,
+            Derivation::V2 => Some((3, 1, 0)),
+        }
+    }
+}
+
+impl fmt::Display for Derivation {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(match self {
+            Derivation::V1 => "v1",
+            Derivation::V2 => "v2",
+        })
+    }
+}
+
+impl FromStr for Derivation {
+    type Err = IdentityError;
+
+    /// Accepts `v1` or `v2` (case-insensitive).
+    fn from_str(s: &str) -> Result<Self, Self::Err> {
+        match s.to_ascii_lowercase().as_str() {
+            "v1" => Ok(Derivation::V1),
+            "v2" => Ok(Derivation::V2),
+            _ => Err(IdentityError::UnknownDerivation(s.to_owned())),
+        }
+    }
+}
+
 #[derive(Debug, Error, PartialEq, Eq)]
 pub enum IdentityError {
     #[error("identity {0:?} has no host part")]
     MissingHost(String),
     #[error("unknown curve {0:?}; expected ed25519 or nistp256")]
     UnknownCurve(String),
+    #[error("unknown key derivation {0:?}; expected v1 or v2")]
+    UnknownDerivation(String),
     #[error("bad key slot {0:?}; expected ECC1 to ECC16 or RSA1 to RSA4")]
     BadSlot(String),
     #[error("the token cannot sign a {0} digest; use sha256 or sha512")]
     UnsupportedHash(HashAlg),
-    #[error("bad key label {0:?}; expected <ssh://[user@]host|curve[|slot]>")]
+    #[error("bad key label {0:?}; expected <ssh://[user@]host|curve[|slot or v2]>")]
     BadLabel(String),
     #[error("identity {0:?} has a port that is not a number from 1 to 65535")]
     BadPort(String),
@@ -305,8 +371,8 @@ impl fmt::Display for KeySource {
 /// a slot and the curve it was written with, and an RSA key has just a slot.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum KeyKind {
-    /// Derived from the identity hash on `Curve`.
-    Derived(Curve),
+    /// Derived from the identity hash on `Curve`, with the given scheme.
+    Derived(Curve, Derivation),
     /// The key in an ECC slot; `curve` must match the type it was written with.
     StoredEcc { slot: EccSlot, curve: Curve },
     /// The key in an RSA slot.
@@ -317,14 +383,14 @@ impl KeyKind {
     /// The ECC curve, if this is not an RSA key.
     pub fn curve(&self) -> Option<Curve> {
         match *self {
-            KeyKind::Derived(curve) | KeyKind::StoredEcc { curve, .. } => Some(curve),
+            KeyKind::Derived(curve, _) | KeyKind::StoredEcc { curve, .. } => Some(curve),
             KeyKind::StoredRsa(_) => None,
         }
     }
 
     pub fn slot(&self) -> Option<Slot> {
         match *self {
-            KeyKind::Derived(_) => None,
+            KeyKind::Derived(..) => None,
             KeyKind::StoredEcc { slot, .. } => Some(Slot::Ecc(slot)),
             KeyKind::StoredRsa(slot) => Some(Slot::Rsa(slot)),
         }
@@ -332,6 +398,14 @@ impl KeyKind {
 
     pub fn source(&self) -> KeySource {
         self.slot().map_or(KeySource::Derived, KeySource::Stored)
+    }
+
+    /// The derivation scheme, if this is a derived key.
+    pub fn derivation(&self) -> Option<Derivation> {
+        match *self {
+            KeyKind::Derived(_, derivation) => Some(derivation),
+            KeyKind::StoredEcc { .. } | KeyKind::StoredRsa(_) => None,
+        }
     }
 
     pub fn is_rsa(&self) -> bool {
@@ -372,7 +446,8 @@ impl KeyKind {
 impl fmt::Display for KeyKind {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
-            KeyKind::Derived(curve) => write!(f, "derived {curve}"),
+            KeyKind::Derived(curve, Derivation::V1) => write!(f, "derived {curve}"),
+            KeyKind::Derived(curve, Derivation::V2) => write!(f, "derived v2 {curve}"),
             KeyKind::StoredEcc { slot, curve } => write!(f, "{curve} in {slot}"),
             KeyKind::StoredRsa(slot) => write!(f, "rsa in {slot}"),
         }
@@ -388,11 +463,17 @@ pub struct KeySpec {
 }
 
 impl KeySpec {
-    /// A key derived from `identity` on `curve`.
+    /// A key derived from `identity` on `curve` with the default scheme,
+    /// [`Derivation::V1`].
     pub fn derived(identity: Identity, curve: Curve) -> Self {
+        Self::derived_with(identity, curve, Derivation::V1)
+    }
+
+    /// A key derived from `identity` on `curve` with `derivation`.
+    pub fn derived_with(identity: Identity, curve: Curve, derivation: Derivation) -> Self {
         KeySpec {
             identity,
-            kind: KeyKind::Derived(curve),
+            kind: KeyKind::Derived(curve, derivation),
         }
     }
 
@@ -428,7 +509,7 @@ impl KeySpec {
     /// Slot byte of the `OKGETPUBKEY` request.
     pub fn pubkey_slot(&self) -> u8 {
         match self.kind {
-            KeyKind::Derived(_) => DERIVED_KEY_SLOT,
+            KeyKind::Derived(_, derivation) => derivation.pubkey_slot(),
             KeyKind::StoredEcc { slot, .. } => slot.device_slot(),
             KeyKind::StoredRsa(slot) => slot.device_slot(),
         }
@@ -444,7 +525,7 @@ impl KeySpec {
     /// firmware to derive the key, the real slot uses the stored one.
     pub fn sign_slot(&self) -> u8 {
         match self.kind {
-            KeyKind::Derived(curve) => curve.sign_slot(),
+            KeyKind::Derived(curve, derivation) => derivation.sign_slot(curve),
             KeyKind::StoredEcc { slot, .. } => slot.device_slot(),
             KeyKind::StoredRsa(slot) => slot.device_slot(),
         }
@@ -463,12 +544,12 @@ impl KeySpec {
     /// identity hash appended so the token can derive the key.
     pub fn sign_message(&self, blob: &[u8], hash: HashAlg) -> Result<Vec<u8>, IdentityError> {
         let mut message = match self.kind {
-            KeyKind::Derived(Curve::Ed25519)
+            KeyKind::Derived(Curve::Ed25519, _)
             | KeyKind::StoredEcc {
                 curve: Curve::Ed25519,
                 ..
             } => blob.to_vec(),
-            KeyKind::Derived(Curve::NistP256)
+            KeyKind::Derived(Curve::NistP256, _)
             | KeyKind::StoredEcc {
                 curve: Curve::NistP256,
                 ..
@@ -479,7 +560,7 @@ impl KeySpec {
                 other => return Err(IdentityError::UnsupportedHash(other)),
             },
         };
-        if let KeyKind::Derived(_) = self.kind {
+        if let KeyKind::Derived(..) = self.kind {
             message.extend_from_slice(&self.identity.derivation_hash());
         }
         Ok(message)
@@ -491,12 +572,12 @@ impl KeySpec {
     /// derived one.
     pub fn max_blob_len(&self) -> Option<usize> {
         match self.kind {
-            KeyKind::Derived(Curve::Ed25519) => Some(crate::protocol::MAX_LARGE_PAYLOAD - 32),
+            KeyKind::Derived(Curve::Ed25519, _) => Some(crate::protocol::MAX_LARGE_PAYLOAD - 32),
             KeyKind::StoredEcc {
                 curve: Curve::Ed25519,
                 ..
             } => Some(crate::protocol::MAX_LARGE_PAYLOAD),
-            KeyKind::Derived(Curve::NistP256)
+            KeyKind::Derived(Curve::NistP256, _)
             | KeyKind::StoredEcc {
                 curve: Curve::NistP256,
                 ..
@@ -506,18 +587,22 @@ impl KeySpec {
     }
 
     /// Comment placed on the public key line: `<ssh://user@host|curve>` for a
-    /// derived key, as the Python agent writes it, with the slot appended as
-    /// a third field for a stored key (`|ECC3` or `|RSA1`) so that keys for
-    /// one identity never share a label.
+    /// derived key, as the Python agent writes it, with a third field for
+    /// any other key so that keys for one identity never share a label: the
+    /// slot of a stored key (`|ECC3` or `|RSA1`), or `|v2` for a key
+    /// derived with [`Derivation::V2`]. (The Python agent gives v2 keys the
+    /// v1 label.)
     pub fn label(&self) -> String {
-        match self.slot() {
-            None => format!("<ssh://{}|{}>", self.identity, self.kind.legacy_name()),
-            Some(slot) => format!(
-                "<ssh://{}|{}|{slot}>",
-                self.identity,
-                self.kind.legacy_name()
-            ),
-        }
+        let third = match (self.slot(), self.kind.derivation()) {
+            (Some(slot), _) => format!("|{slot}"),
+            (None, Some(Derivation::V2)) => format!("|{}", Derivation::V2),
+            (None, _) => String::new(),
+        };
+        format!(
+            "<ssh://{}|{}{third}>",
+            self.identity,
+            self.kind.legacy_name()
+        )
     }
 
     /// The inverse of [`Self::label`]: recover the key from a public key
@@ -537,8 +622,13 @@ impl KeySpec {
         if fields.next().is_some() {
             return Err(bad());
         }
+        if let (Ok(curve), Some(third)) = (curve.parse::<Curve>(), slot)
+            && third.eq_ignore_ascii_case("v2")
+        {
+            return Ok(KeySpec::derived_with(identity, curve, Derivation::V2));
+        }
         let kind = match (curve.parse::<Curve>(), slot.map(str::parse::<Slot>)) {
-            (Ok(curve), None) => KeyKind::Derived(curve),
+            (Ok(curve), None) => KeyKind::Derived(curve, Derivation::V1),
             (Ok(curve), Some(Ok(Slot::Ecc(slot)))) => KeyKind::StoredEcc { slot, curve },
             (Err(_), Some(Ok(Slot::Rsa(slot)))) if curve.eq_ignore_ascii_case("rsa") => {
                 KeyKind::StoredRsa(slot)
@@ -880,6 +970,46 @@ mod tests {
     }
 
     #[test]
+    fn derived_v2_slots_and_label() {
+        let id: Identity = "ferris@example.com".parse().unwrap();
+        let ed = KeySpec::derived_with(id.clone(), Curve::Ed25519, Derivation::V2);
+        let p256 = KeySpec::derived_with(id.clone(), Curve::NistP256, Derivation::V2);
+        assert_eq!(ed.pubkey_slot(), 232);
+        assert_eq!(ed.pubkey_tag(), 0x01);
+        assert_eq!(ed.sign_slot(), 221);
+        assert_eq!(p256.pubkey_slot(), 232);
+        assert_eq!(p256.pubkey_tag(), 0x02);
+        assert_eq!(p256.sign_slot(), 222);
+        // The payload is the same as for v1; only the slot byte differs.
+        assert_eq!(
+            p256.sign_message(b"abc", HashAlg::Sha512).unwrap(),
+            KeySpec::derived(id.clone(), Curve::NistP256)
+                .sign_message(b"abc", HashAlg::Sha512)
+                .unwrap()
+        );
+        assert_eq!(ed.max_blob_len(), Some(709));
+        assert_eq!(ed.slot(), None);
+        assert_eq!(ed.source(), KeySource::Derived);
+        assert_eq!(ed.label(), "<ssh://ferris@example.com|ed25519|v2>");
+        assert_eq!(p256.kind.to_string(), "derived v2 nistp256");
+        assert_eq!(ed.kind.derivation(), Some(Derivation::V2));
+        assert_eq!(
+            KeySpec::derived(id.clone(), Curve::Ed25519)
+                .kind
+                .derivation(),
+            Some(Derivation::V1)
+        );
+        assert_eq!(
+            KeySpec::rsa(id, RsaSlot::new(1).unwrap()).kind.derivation(),
+            None
+        );
+        assert_eq!("V2".parse::<Derivation>().unwrap(), Derivation::V2);
+        assert_eq!("v1".parse::<Derivation>().unwrap(), Derivation::V1);
+        assert!("v3".parse::<Derivation>().is_err());
+        assert!("2".parse::<Derivation>().is_err());
+    }
+
+    #[test]
     fn label_round_trips_through_from_label() {
         let id: Identity = "ferris@example.com".parse().unwrap();
         let specs = [
@@ -888,6 +1018,8 @@ mod tests {
             KeySpec::stored(id.clone(), Curve::NistP256, EccSlot::new(3).unwrap()),
             KeySpec::rsa(id.clone(), RsaSlot::new(1).unwrap()),
             KeySpec::derived("example.com".parse().unwrap(), Curve::Ed25519),
+            KeySpec::derived_with(id.clone(), Curve::Ed25519, Derivation::V2),
+            KeySpec::derived_with(id.clone(), Curve::NistP256, Derivation::V2),
         ];
         for spec in &specs {
             assert_eq!(
@@ -909,6 +1041,9 @@ mod tests {
             "<ssh://ferris@example.com|rsa>",
             "<ssh://ferris@example.com|rsa|ECC3>",
             "<ssh://ferris@example.com|ed25519|ECC3|x>",
+            "<ssh://ferris@example.com|ed25519|v3>",
+            "<ssh://ferris@example.com|rsa|v2>",
+            "<ssh://ferris@example.com|ed25519|v2|x>",
             "<ssh://|ed25519>",
         ] {
             assert!(KeySpec::from_label(bad).is_err(), "{bad}");

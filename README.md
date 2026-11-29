@@ -127,6 +127,15 @@ RSA keys are never derived, only stored. The token signs SHA-256 or SHA-512
 digests, so a client asking for the legacy SHA-1 `ssh-rsa` signature is
 refused; OpenSSH has asked for `rsa-sha2-*` since 7.2.
 
+Firmware v3.1.0 adds a second derivation scheme, HKDF-SHA256 in place of the
+original SHA-256. Pass `--derivation v2` (or set `derivation = "v2"` in the
+config, globally or per identity) to use it. It gives a different key for the
+same identity, so `v1` stays the default and existing `authorized_keys`
+entries keep working; it is the same key as the Python agent's
+`--skey derived-v2`. A v2 key's comment ends in `|v2`
+(`<ssh://ferris@example.com|ed25519|v2>`), and on older firmware okagent
+refuses it with an error naming the firmware version.
+
 `okagent ssh-copy-id` installs the identity's public key on the host by
 running `ssh-copy-id` against a temporary agent that serves only that key, so
 its trial login and the install both sign with the token. The host part is the
@@ -278,6 +287,7 @@ or `--config`) supplies defaults so identities need not be repeated:
 
 ```toml
 curve = "ed25519"                       # default for identities without a curve
+# derivation = "v2"                     # default key derivation; v1 unless set
 notify-command = "notify-send OnlyKey"  # optional
 # socket = "/run/user/1000/okagent/agent.sock"
 # pubkey-file = "/home/ferris/.ssh/onlykey.pub"
@@ -293,6 +303,10 @@ name = "ferris@example.com"
 [[identity]]
 name = "git@github.com"
 curve = "nistp256"
+
+[[identity]]
+name = "ferris@new.example.com"
+derivation = "v2"                       # HKDF derivation, firmware v3.1.0+
 
 [[identity]]
 name = "ferris@legacy.example.com"
@@ -582,6 +596,12 @@ Examples: `cargo run --example pubkey -- ferris@example.com` and
   `data || hash`, split into 57-byte HID reports. The device strips the hash,
   derives the key, and signs `data`. The challenge digits are bytes 0, 15 and
   31 of `SHA-256(data || hash)`, each `% 6 + 1`.
+- Derivation v2 (firmware v3.1.0+) uses the same requests with other slot
+  numbers: `OKGETPUBKEY` slot 232, `OKSIGN` slot 221 (ed25519) or 222
+  (nistp256). The token derives the key as
+  `HKDF-SHA256(salt = 0x20 || hash, ikm = slot-132 secret, info = "onlykey/agent/v2")`
+  instead of `SHA-256(secret || hash)`. Older firmware does not answer slot
+  232 at all, so okagent checks the version from the `OKSETTIME` reply first.
 - The firmware reassembles at most 13 reports, 741 bytes, and answers a 14th
   with "packets received exceeded size limit". Ed25519 signs the message
   itself, so an ed25519 blob is limited to 709 bytes (derived) or 741 bytes
@@ -720,6 +740,7 @@ okagent debug-sign ferris@example.com         # hidden; 114-byte payload proves 
 okagent run ferris@example.com -- ssh-add -L
 okagent pubkey ferris@example.com --slot ECC3 # same key as `onlykey-agent ferris@example.com -sk ECC3`
 okagent pubkey ferris@example.com --slot RSA1 # same key as `onlykey-agent ferris@example.com -sk RSA1 -e rsa2048`
+okagent pubkey ferris@example.com --derivation v2 # same key as `onlykey-agent ferris@example.com --skey derived-v2`
 ```
 
 An empty ECC slot answers "Error no ECC Private Key set in this slot" and an

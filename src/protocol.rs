@@ -20,8 +20,12 @@ pub const CHUNK_SIZE: usize = 57;
 /// 14th is answered with "packets received exceeded size limit". Measured
 /// on firmware v3.0.4-prodc and confirmed in `okcore.cpp`.
 pub const MAX_LARGE_PAYLOAD: usize = 13 * CHUNK_SIZE;
-/// Slot number meaning "derive the key from the payload hash".
+/// Slot number meaning "derive the key from the payload hash", with the
+/// original scheme ([`crate::identity::Derivation::V1`]).
 pub const DERIVED_KEY_SLOT: u8 = 132;
+/// The same with the HKDF scheme of firmware v3.1.0
+/// ([`crate::identity::Derivation::V2`]). Older firmware does not answer it.
+pub const DERIVED_V2_KEY_SLOT: u8 = 232;
 
 /// A single HID report.
 pub type Report = [u8; REPORT_SIZE];
@@ -90,7 +94,7 @@ pub fn settime_report(epoch: u32) -> Report {
 /// Modulus and signature lengths of the RSA keys the token can hold.
 pub const RSA_LENGTHS: [usize; 2] = [256, 512];
 
-/// The `OKGETPUBKEY` request: `slot` is 132 for a derived key, the ECC slot
+/// The `OKGETPUBKEY` request: `slot` is 132 (232 for v2) for a derived key, the ECC slot
 /// (101 to 116) or the RSA slot (1 to 4) of a stored one; the payload is a
 /// one-byte tag (the curve tag, or `0x00` for RSA) followed by the 32-byte
 /// identity hash. The firmware only reads the payload when it derives, but
@@ -130,6 +134,21 @@ pub fn chunk_large_message(
             encode_report(op, Some(slot), Some(size), chunk)
         })
         .collect()
+}
+
+/// The `major.minor.patch` numbers of a firmware version string such as
+/// `v3.1.0-prodc`, or `None` if it does not start that way.
+pub fn firmware_version_numbers(version: &str) -> Option<(u32, u32, u32)> {
+    let rest = version.strip_prefix('v')?;
+    let mut parts = rest.splitn(3, '.');
+    let major = parts.next()?.parse().ok()?;
+    let minor = parts.next()?.parse().ok()?;
+    let tail = parts.next()?;
+    let end = tail
+        .find(|c: char| !c.is_ascii_digit())
+        .unwrap_or(tail.len());
+    let patch = tail[..end].parse().ok()?;
+    Some((major, minor, patch))
 }
 
 /// Lock state reported in reply to `OKSETTIME`.
@@ -444,6 +463,17 @@ mod tests {
                 "Timeout occured while waiting for confirmation on OnlyKey".into()
             )
         );
+    }
+
+    #[test]
+    fn parses_firmware_version_numbers() {
+        assert_eq!(firmware_version_numbers("v3.1.0-prodc"), Some((3, 1, 0)));
+        assert_eq!(firmware_version_numbers("v3.0.4-prodc"), Some((3, 0, 4)));
+        assert_eq!(firmware_version_numbers("v3.0.4-pr"), Some((3, 0, 4)));
+        assert_eq!(firmware_version_numbers("v10.12.3"), Some((10, 12, 3)));
+        assert_eq!(firmware_version_numbers("v3.1"), None);
+        assert_eq!(firmware_version_numbers("3.1.0"), None);
+        assert_eq!(firmware_version_numbers(""), None);
     }
 
     #[test]
