@@ -860,6 +860,7 @@ dependencies = [
  "clap_complete",
  "hex",
  "onlykey-agent",
+ "p256",
  "rand_core",
  "sha2",
  "ssh-key",

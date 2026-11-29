@@ -24,6 +24,7 @@ ssh-key = { version = "0.6.7", features = ["ed25519", "p256", "rsa", "encryption
 
 [dev-dependencies]
 onlykey-agent = { path = "..", version = "3.0.0", features = ["test-util"] }
+p256 = "0.13"
 rand_core = { version = "0.6", features = ["getrandom"] }
 tempfile = "3"
 # Backup text with its hash, for `backup verify` tests.
