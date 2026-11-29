@@ -372,6 +372,9 @@ pub mod fake {
         Reply(Report),
         /// The next read returns nothing.
         Timeout,
+        /// The next read returns nothing after this long, as a token
+        /// that is busy between replies.
+        Pause(Duration),
     }
 
     /// Replays a script and panics on any deviation from it.
@@ -437,6 +440,11 @@ pub mod fake {
                 }
                 Some(Step::Timeout) => {
                     self.steps.pop_front();
+                    Ok(None)
+                }
+                Some(&Step::Pause(pause)) => {
+                    self.steps.pop_front();
+                    std::thread::sleep(pause);
                     Ok(None)
                 }
                 Some(Step::ExpectWrite(_)) | None => Ok(None),

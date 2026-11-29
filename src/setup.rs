@@ -34,7 +34,7 @@
 //! # Ok(()) }
 //! ```
 
-use crate::device::{DeviceError, OnlyKey};
+use crate::device::{DeviceError, OnlyKey, is_duo};
 use crate::protocol::{self, DeviceStatus, Opcode};
 use crate::transport::HidTransport;
 use std::fmt;
@@ -70,6 +70,8 @@ pub enum SetupError {
     PinsDontMatch,
     #[error("PIN setup was cancelled")]
     Cancelled,
+    #[error("the OnlyKey confirmed {confirmed} of the {expected} PINs sent")]
+    NotAllConfirmed { confirmed: usize, expected: usize },
     #[error("unexpected reply while setting the {kind} PIN: {reply:?}")]
     UnexpectedReply { kind: PinKind, reply: String },
 }
@@ -278,14 +280,32 @@ impl<T: HidTransport> OnlyKey<T> {
             &payload[..],
         )?);
         self.write_reports(&[*report])?;
+        // The token confirms each PIN in turn, blinking for 600 ms after
+        // each, so wait for every reply rather than for a quiet gap; a reply
+        // left unread would be taken as the answer to the next request. A
+        // DUO skips the second-profile PIN without a reply. Its version is
+        // only known once unlocked, but a DUO is never opened on first use:
+        // the transport does not list it.
+        let skipped = pins.second_profile.is_some() && self.firmware_version().is_some_and(is_duo);
+        let expected = count - usize::from(skipped);
         let timeout = self.timeouts().sign;
-        match self.await_confirmations(timeout) {
-            // A DUO does not set the second-profile PIN, so it may confirm
-            // one fewer.
-            Ok(_) => Ok(()),
-            Err(DeviceError::NoResponse(_)) => Err(SetupError::NotAccepted.into()),
-            Err(e) => Err(e),
+        for confirmed in 0..expected {
+            match self.await_confirmation(timeout) {
+                Ok(_) => {}
+                Err(DeviceError::NoResponse(_)) if confirmed == 0 => {
+                    return Err(SetupError::NotAccepted.into());
+                }
+                Err(DeviceError::NoResponse(_)) => {
+                    return Err(SetupError::NotAllConfirmed {
+                        confirmed,
+                        expected,
+                    }
+                    .into());
+                }
+                Err(e) => return Err(e),
+            }
         }
+        Ok(())
     }
 
     /// A locked token would take the requests as a login attempt, or not
@@ -477,6 +497,77 @@ mod tests {
             ..Default::default()
         })
         .unwrap();
+        ok.into_transport().assert_done();
+    }
+
+    fn all_pins_request(pins: &Pins) -> Report {
+        let mut payload = [0u8; 48];
+        for (field, pin) in
+            payload
+                .chunks_mut(16)
+                .zip([pins.primary, pins.second_profile, pins.self_destruct])
+        {
+            if let Some(pin) = pin {
+                field[..pin.len()].copy_from_slice(pin.as_bytes());
+            }
+        }
+        protocol::encode_report(Opcode::Pin, Some(0xFF), None, &payload).unwrap()
+    }
+
+    const ALL_PINS: Pins = Pins {
+        primary: Some("1234561"),
+        second_profile: Some("2345612"),
+        self_destruct: Some("6543216543"),
+    };
+
+    /// The token blinks between confirmations for longer than the quiet gap
+    /// that ends other multi-reply requests; every reply must still be read.
+    #[test]
+    fn each_pin_is_confirmed_even_after_a_pause() {
+        // Longer than `gap` (20 ms), shorter than `sign` (50 ms).
+        let pause = Step::Pause(Duration::from_millis(35));
+        let mut steps = vec![Step::ExpectWrite(all_pins_request(&ALL_PINS))];
+        for _ in 0..3 {
+            steps.push(pause.clone());
+            steps.push(Step::Reply(text("Successfully set PIN")));
+        }
+        let mut ok = device(DeviceStatus::Uninitialized, steps);
+        ok.set_pins(&ALL_PINS).unwrap();
+        ok.into_transport().assert_done();
+    }
+
+    #[test]
+    fn a_missing_confirmation_is_an_error() {
+        let mut ok = device(
+            DeviceStatus::Uninitialized,
+            vec![
+                Step::ExpectWrite(all_pins_request(&ALL_PINS)),
+                Step::Reply(text("Successfully set PIN")),
+                Step::Reply(text("Successfully set PIN")),
+            ],
+        );
+        match ok.set_pins(&ALL_PINS) {
+            Err(DeviceError::Setup(SetupError::NotAllConfirmed {
+                confirmed: 2,
+                expected: 3,
+            })) => {}
+            other => panic!("{other:?}"),
+        }
+    }
+
+    #[test]
+    fn a_duo_skips_the_second_profile_pin() {
+        let mut ok = device(
+            DeviceStatus::Unlocked {
+                version: "v3.1.0-prodp".into(),
+            },
+            vec![
+                Step::ExpectWrite(all_pins_request(&ALL_PINS)),
+                Step::Reply(text("Successfully set PIN")),
+                Step::Reply(text("Successfully set PIN")),
+            ],
+        );
+        ok.set_pins(&ALL_PINS).unwrap();
         ok.into_transport().assert_done();
     }
 

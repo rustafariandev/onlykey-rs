@@ -121,12 +121,18 @@ pub fn challenge_digits(message: &[u8], firmware_version: &str) -> [u8; 3] {
     let digest = Sha256::digest(message);
     let buttons = if firmware_version == FIVE_BUTTON_FIRMWARE {
         5
-    } else if firmware_version.ends_with(['p', 'n']) {
+    } else if is_duo(firmware_version) {
         3
     } else {
         6
     };
     [digest[0], digest[15], digest[31]].map(|b| b % buttons + 1)
+}
+
+/// Whether `firmware_version` comes from an OnlyKey DUO (see
+/// [`challenge_digits`]).
+pub(crate) fn is_duo(firmware_version: &str) -> bool {
+    firmware_version.ends_with(['p', 'n'])
 }
 
 /// An open, time-synchronised OnlyKey.
