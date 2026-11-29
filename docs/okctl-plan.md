@@ -1,0 +1,94 @@
+# Plan: moving onlykey-cli's commands to okctl
+
+`okctl` manages the token itself; `okagent` signs with its keys. okctl
+follows the Python `onlykey-cli` (onlykey 1.3.1) for what it can do, but
+groups its commands by what they act on instead of copying the flat names.
+Commands move one at a time, each in its own commit with its tests.
+
+Done so far: `okctl backup restore` (from `okagent restore`) and
+`okctl key import` (from `okagent import`).
+
+## The command map
+
+Each onlykey-cli command, the okctl command it becomes, and what the
+`onlykey-agent` library already has for it.
+
+### Phase 1: the library has it
+
+Only the command line is missing. These can move in any order.
+
+| onlykey-cli | okctl | Library |
+| --- | --- | --- |
+| `settime`, `fwversion`, `version` | `okctl status` | `OnlyKey::open` (sets the time), `status`, `firmware_version` |
+| `init` | `okctl pin set [--second-profile \| --self-destruct]` | `setup::set_pin`, which takes the PIN on the buttons |
+| `getlabels` | `okctl slot list` | `slot_labels` |
+| `setslot SLOT FIELD VALUE` | `okctl slot set SLOT --label/--url/--username/--password/--totp/--delay1..3/--after-username/...` | `set_slot_field`, `SlotField` |
+| `wipeslot SLOT` | `okctl slot wipe SLOT` | `wipe_slot` |
+| `getkeylabels` | `okctl key list` | `key_labels`, `stored_public_key` |
+| `setkey` (hex key), `loadkey` (key file) | `okctl key load SLOT --type TYPE [--usage ...] FILE` | `set_ecc_key`, `set_rsa_key`, `set_kem_key`, `set_hmac_key` |
+| `genkey` | `okctl key generate SLOT --type TYPE [--usage ...]` | `generate_ecc_key`, `generate_kem_key` |
+| `wipekey SLOT` | `okctl key wipe SLOT` | `wipe_key` |
+| `setkey ... label` | `okctl key label SLOT TEXT` | `set_key_label` |
+| `idletimeout`, `wipemode`, `keytypespeed`, `ledbrightness`, `keylayout`, `lockbutton`, `hmackeymode`, `sysadminmode`, `touchsense`, `backupkeymode` | `okctl config set NAME VALUE` | `apply_setting`, `Setting` |
+| `touchsense` (challenge modes for PGP, SSH, web derive) | `okctl config set derived-input / stored-input / web-derive-input` | `Setting::DerivedKeyInput`, `StoredKeyInput`, `WebDeriveInput` |
+| `backuppassphrase` | `okctl backup passphrase` | `set_backup_passphrase` |
+| (none; the app's Verify Backup) | `okctl backup verify FILE` | `Backup::parse`, `is_verified`; needs no token |
+
+### Phase 2: the library needs a little
+
+| onlykey-cli | okctl | Missing |
+| --- | --- | --- |
+| `capabilities` | `okctl status --capabilities` | parsing the OKGETLABELS `c` report (magic 202, flags NO_PRESS, DEBUG, DUO, PQC, HKDF_V2) |
+| `webcryptpolicy 0-3` | `okctl config set web-crypt-policy` | `Setting` variant for field 31 |
+| `backupkeymode 0` (unlock) | `okctl config set backup-key-mode` | `Setting::LockBackupKey` only sends 1 |
+| `decryptpqc`, `loadpqc` | `okctl kem decapsulate / load` | the library has these; okctl needs file formats for keys and ciphertexts |
+| `wink`, `ping`, `rng` | `okctl fido wink / ping`, `okctl rng` | CTAPHID WINK and PING, and the OnlyKey RNG request |
+| `credential` (list, delete) | `okctl fido credential list / delete` | `credman::enumerate` exists; deleting does not |
+| `set-pin`, `change-pin` | `okctl fido pin set / change` | CTAP2 clientPin setPIN and changePIN (`pin.rs` already does key agreement) |
+
+### Phase 3: new protocol work, more risk
+
+| onlykey-cli | okctl | Notes |
+| --- | --- | --- |
+| `signpqc` | `okctl kem sign` / `okctl pqc sign` | ML-DSA signing; not in the library |
+| `reset` | `okctl fido reset` | wipes every FIDO credential; ask twice |
+| `loadfirmware` | `okctl firmware update FILE` | bootloader protocol; a mistake can leave the token needing recovery. Last, and only if wanted |
+
+### Left out
+
+- onlykey-cli's interactive prompt (running it with no arguments).
+- DUO-only paths (`getduolabels`, DUO PIN entry): the DUO is out of scope.
+
+## Rules every moved command follows
+
+- **No secrets on the command line.** Passwords, TOTP secrets, PINs and
+  passphrases are asked for on the terminal, or read from a file or stdin,
+  never taken as arguments (onlykey-cli takes several as arguments).
+- **Config mode is not detected.** Like `key import`, a command that needs
+  config mode says so in its help and reports the firmware's refusal; it
+  does not probe the token first.
+- **Destructive commands confirm**, with `-y` to skip, as `key import` and
+  `backup restore` do.
+- **Nothing that types is triggered in tests on the gadget backend**: the
+  simulator's typing reaches the desktop. Use the socket backend instead.
+- Each command gets: a section in `okctl/okctl.1`, a README row, unit tests
+  against a scripted token (with Python goldens where a request is new), and
+  a simulator run when the request changes the token.
+
+## Order
+
+1. `okctl status`, `slot list`, `key list`: read-only, so they are safe
+   to try on real hardware first.
+2. `config set`, `key generate / load / wipe / label`, `slot set / wipe`.
+3. `pin set`, `backup passphrase`, `backup verify`.
+4. Phase 2, then Phase 3 only on request.
+
+## Open questions
+
+- Should `okagent slots`, `status` and `devices` move to okctl as well, or
+  stay in okagent (where `slots` helps choose `--slot`)? They could live in
+  both for a release.
+- Should `okctl config set` take onlykey-cli's numbers (`wipemode 2`) or
+  names (`wipe-mode full`)? Names are clearer; numbers match the docs at
+  docs.crp.to.
+- Does okctl need a `--device PATH` to choose between several OnlyKeys?

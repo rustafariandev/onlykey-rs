@@ -75,7 +75,6 @@ from the checkout, or copy it to `~/.local/share/man/man1/` to get
 | `okagent status` | Firmware version and lock state of the attached token. |
 | `okagent devices` | Attached OnlyKeys and FIDO security keys, with the paths `--fido-device` takes. |
 | `okagent slots [-f] [-v] [SLOT...]` | The labels of the token's RSA1-4 and ECC1-16 slots (or only the named ones, e.g. `RSA1 ECC3`). `-f` adds the key type (or `empty`) and SHA256 fingerprint, `-v` the key type and public key; with either, the token flashes red for each empty slot. |
-| `okagent import --slot SLOT FILE` | Write an OpenSSH private key (ed25519 or nistp256 into ECC1-16, RSA-2048 or RSA-4096 into RSA1-4) into a slot, for signing, so the OnlyKey app is not needed for that. Put the token in config mode first (hold button 6, then enter the PIN). The slot is not checked, so any key already there is replaced: okagent warns and asks first, and `-y` writes without asking. `--label` sets the slot's label. |
 | `okagent load-resident` | Add the resident SSH keys on FIDO security keys to the agent, keeping verify-required (unlike `ssh-add -K`). |
 | `okagent pubkey ID...` | Public keys in `authorized_keys` format. |
 | `okagent run ID... -- CMD` | Run a command with a temporary agent in `SSH_AUTH_SOCK` (and `SSH_AGENT_PID`). |
@@ -543,12 +542,13 @@ so add `notify-command` to the config to see them.
 
 ## okctl
 
-Token management that is not about SSH, in the spirit of the Python
-`onlykey-cli`, with commands grouped by what they act on. `man okctl` has
+Managing the token itself, in the spirit of the Python `onlykey-cli`, with
+commands grouped by what they act on; signing with its keys is okagent's. `man okctl` has
 the details.
 
 | Command | What it does |
 | --- | --- |
+| `okctl key import --slot SLOT FILE` | Write an OpenSSH private key (ed25519 or nistp256 into ECC1-16, RSA-2048 or RSA-4096 into RSA1-4) into a slot, for signing, so the OnlyKey app is not needed for that. Put the token in config mode first (hold button 6, then enter the PIN). The slot is not checked, so any key already there is replaced: okctl warns and asks first, and `-y` writes without asking. `--label` sets the slot's label. |
 | `okctl backup restore FILE` | Restore a backup the OnlyKey typed out (button 1 held for 5 seconds) onto the token, as the OnlyKey app's Restore tab does. Put the token in config mode first. It must hold the backup passphrase (set when the token was set up) or backup key the backup was made with. okctl checks the backup's hash, warns that the restore replaces what the backup holds and asks first (`-y` restores without asking). The token restarts when done: replug it and enter the PIN. |
 
 ## The onlykey-agent library

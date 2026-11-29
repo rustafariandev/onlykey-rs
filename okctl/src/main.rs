@@ -3,6 +3,7 @@
 //! act on.
 
 mod backup;
+mod key;
 
 use anyhow::Result;
 use clap::{CommandFactory, Parser, Subcommand};
@@ -27,6 +28,9 @@ pub enum Cmd {
     /// Backups the OnlyKey made.
     #[command(subcommand)]
     Backup(backup::BackupCmd),
+    /// The keys in the OnlyKey's RSA and ECC slots.
+    #[command(subcommand)]
+    Key(key::KeyCmd),
     /// Print a shell completion script for the given shell.
     Completions {
         /// Shell to generate a completion script for.
@@ -40,6 +44,7 @@ fn main() -> ExitCode {
     init_logging(cli.verbose);
     let result = match cli.command {
         Cmd::Backup(cmd) => backup::run(cmd),
+        Cmd::Key(cmd) => key::run(cmd),
         Cmd::Completions { shell } => completions(shell),
     };
     match result {

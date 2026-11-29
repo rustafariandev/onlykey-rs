@@ -18,9 +18,12 @@ clap_complete = "4.5"
 tracing-subscriber = { version = "0.3", features = ["env-filter"] }
 anyhow = "1"
 zeroize = "1"
+ssh-key = { version = "0.6.7", features = ["ed25519", "p256", "rsa", "encryption"] }
 
 [dev-dependencies]
 onlykey-agent = { path = "..", version = "3.0.0", features = ["test-util"] }
+rand_core = { version = "0.6", features = ["getrandom"] }
+tempfile = "3"
 
 [lints]
 workspace = true

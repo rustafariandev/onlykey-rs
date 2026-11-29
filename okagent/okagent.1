@@ -21,16 +21,6 @@ okagent \- SSH agent backed by an OnlyKey hardware token
 .YS
 .SY okagent
 .RI [ options ]
-.B import
-.B \-\-slot
-.I slot
-.RB [ \-y ]
-.RB [ \-\-label
-.IR text ]
-.I file
-.YS
-.SY okagent
-.RI [ options ]
 .B load-resident
 .RB [ \-\-socket
 .IR path ]
@@ -464,55 +454,6 @@ it flashes red once for each empty slot, as it does whenever an empty slot is
 asked for its key, and okagent says so on standard error before asking; the
 firmware offers no other way to tell an empty slot from a full one, so naming
 the slots of interest avoids asking the rest.
-.TP
-.BI "import \-\-slot " "slot file"
-Write the private key in
-.IR file ,
-in the OpenSSH format
-.B ssh\-keygen
-writes, into
-.IR slot ,
-so that okagent can sign with it through
-.BR \-\-slot ,
-without the OnlyKey app.
-An ed25519 or nistp256 key goes in
-.B ECC1
-to
-.BR ECC16 ,
-an RSA-2048 or RSA-4096 key (public exponent 65537) in
-.B RSA1
-to
-.BR RSA4 .
-A passphrase-protected
-.I file
-is decrypted with a passphrase asked for on the terminal.
-The key is written for signing only.
-.IP
-The token writes keys only in config mode, so put it in config mode first
-(hold button 6 until it flashes red, then enter the PIN).
-Outside config mode the token refuses the write and okagent says so.
-The slot is not checked first, because in config mode the token does not say
-what a slot holds: any key already there is replaced.
-okagent warns about this and writes only if you answer
-.BR y ;
-.B \-y
-.RB ( \-\-yes )
-writes without asking, and without a terminal to ask on okagent stops unless
-.B \-y
-is given.
-The token signs with the new key only once it has left config mode (hold
-button 3, or replug it, and enter the PIN);
-.B slots \-f
-then shows the key.
-.IP
-.B \-\-label
-also sets the slot's label (at most 16 bytes), as
-.B slots
-shows it.
-The old key cannot be recovered once replaced, and okagent keeps no copy of
-the new one, so keep
-.I file
-(or another backup) if you will need the key again.
 .TP
 .BI pubkey " " [ identity \fR.\|.\|.]
 Print the public key of each identity, one per line, in
@@ -1292,11 +1233,13 @@ exits with the status of
 exits with the status of
 .BR ssh-copy-id (1).
 .SH EXAMPLES
-Move an existing key onto the token (in config mode), then use it:
+Move an existing key onto the token with
+.BR okctl (1)
+(in config mode), then use it:
 .PP
 .RS
 .EX
-okagent import \-\-slot ECC3 \-\-label github ~/.ssh/id_ed25519
+okctl key import \-\-slot ECC3 \-\-label github ~/.ssh/id_ed25519
 okagent run \-\-slot ECC3 git@github.com \-\- git push
 .EE
 .RE

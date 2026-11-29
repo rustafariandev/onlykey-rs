@@ -858,6 +858,9 @@ dependencies = [
  "clap",
  "clap_complete",
  "onlykey-agent",
+ "rand_core",
+ "ssh-key",
+ "tempfile",
  "tracing-subscriber",
  "zeroize",
 ]
