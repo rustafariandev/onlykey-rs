@@ -700,7 +700,15 @@ pub enum StoredPublicKey {
     MlKem768(Vec<u8>),
     /// An X-Wing key (1216 bytes), for [`crate::decrypt`].
     XWing(Vec<u8>),
+    /// A composite post-quantum OpenPGP key in an RSA slot (see
+    /// [`crate::pqc`]). The token gives no public key for it: its public
+    /// keys come from the seeds it was loaded with.
+    CompositePqc,
 }
+
+/// The firmware's answer to a public key request on a slot holding a
+/// composite post-quantum key (okcrypto.cpp `okcrypto_getpubkey`).
+const COMPOSITE_PUBKEY_ERROR: &str = "Error use OKGETPUBKEY PQC for composite keys";
 
 /// Reports in the reply for an ML-KEM-768 or X-Wing public key.
 const KEM_KEY_REPORTS: usize = crate::decrypt::XWING_PUBLIC_KEY_LEN / REPORT_SIZE;
@@ -810,6 +818,9 @@ impl<T: HidTransport> OnlyKey<T> {
         match reply {
             Ok(key) => Ok(Some(key)),
             Err(e) if is_empty_slot_error(&e) => Ok(None),
+            Err(DeviceError::Firmware(text)) if text.starts_with(COMPOSITE_PUBKEY_ERROR) => {
+                Ok(Some(StoredPublicKey::CompositePqc))
+            }
             Err(e) => Err(e),
         }
     }
@@ -1845,6 +1856,10 @@ mod tests {
             request(2),
             Step::Reply(text("Error no RSA Private Key set in this slot")),
         ]);
+        steps.extend([
+            request(4),
+            Step::Reply(text("Error use OKGETPUBKEY PQC for composite keys")),
+        ]);
         steps.extend([request(3), Step::Reply(text("Error device locked"))]);
         let mut ok = device(steps);
         let ecc = |n| Slot::Ecc(EccSlot::new(n).unwrap());
@@ -1873,6 +1888,11 @@ mod tests {
         };
         assert_eq!(n.len(), 256);
         assert_eq!(ok.stored_public_key(rsa(2)).unwrap(), None);
+        // A composite post-quantum key answers with an error, not a key.
+        assert_eq!(
+            ok.stored_public_key(rsa(4)).unwrap(),
+            Some(StoredPublicKey::CompositePqc)
+        );
         assert!(matches!(
             ok.stored_public_key(rsa(3)),
             Err(DeviceError::Locked)

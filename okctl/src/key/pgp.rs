@@ -30,14 +30,23 @@ use std::path::Path;
 use std::process::ExitCode;
 use zeroize::Zeroizing;
 
-/// What `--pgp` writes into a slot.
-#[derive(Debug, PartialEq, Eq)]
+/// What `--pgp` writes into a slot. Its Debug output shows the kind only.
+#[derive(PartialEq, Eq)]
 pub(super) enum PgpSecret {
     /// An Ed25519 seed, a P-256 or secp256k1 scalar, or a Curve25519 scalar
     /// in the firmware's (big-endian) order.
     Ecc(EccKeyType, Zeroizing<[u8; 32]>),
     /// The primes `p || q`, each padded to half the modulus length.
     Rsa(Zeroizing<Vec<u8>>),
+}
+
+impl std::fmt::Debug for PgpSecret {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            PgpSecret::Ecc(kind, _) => write!(f, "PgpSecret::Ecc({kind:?}, <secret>)"),
+            PgpSecret::Rsa(primes) => write!(f, "PgpSecret::Rsa(<{} bytes>)", primes.len()),
+        }
+    }
 }
 
 /// The kind of slot a key goes in, when the OnlyKey can hold it.
@@ -58,6 +67,9 @@ struct Candidate {
     algorithm: String,
     fits: Option<Fits>,
     sign: bool,
+    /// Flagged for authentication, as gpg's `[A]` subkey for SSH is; the
+    /// OnlyKey signs SSH challenges with a key loaded with --sign.
+    auth: bool,
     encrypt: bool,
     revoked: bool,
 }
@@ -72,6 +84,9 @@ impl Candidate {
         let mut usage = Vec::new();
         if self.sign {
             usage.push("sign");
+        }
+        if self.auth {
+            usage.push("authenticate");
         }
         if self.encrypt {
             usage.push("encrypt");
@@ -231,12 +246,16 @@ fn candidate<'a>(
     signatures: impl Iterator<Item = &'a Signature>,
     revoked: bool,
 ) -> Candidate {
-    let (mut sign, mut encrypt, mut flagged) = (false, false, false);
+    let (mut sign, mut auth, mut encrypt, mut flagged) = (false, false, false, false);
     for flags in signatures.map(Signature::key_flags) {
         sign |= flags.sign();
+        auth |= flags.authentication();
         encrypt |= flags.encrypt_comms() || flags.encrypt_storage();
-        flagged |=
-            flags.sign() || flags.encrypt_comms() || flags.encrypt_storage() || flags.certify();
+        flagged |= flags.sign()
+            || flags.authentication()
+            || flags.encrypt_comms()
+            || flags.encrypt_storage()
+            || flags.certify();
     }
     let (algorithm, fits) = algorithm(key.public_params());
     if !flagged {
@@ -256,6 +275,7 @@ fn candidate<'a>(
         algorithm,
         fits,
         sign,
+        auth,
         encrypt,
         revoked,
     }
@@ -342,7 +362,7 @@ fn choose<'a>(
     }
     let decrypts = usage.decrypt || usage.backup;
     let suits = |c: &&Candidate| {
-        !c.revoked && slot_fits(c) && (!usage.sign || c.sign) && (!decrypts || c.encrypt)
+        !c.revoked && slot_fits(c) && (!usage.sign || c.sign || c.auth) && (!decrypts || c.encrypt)
     };
     let matching: Vec<&Candidate> = candidates.iter().filter(suits).collect();
     let purpose = match (usage.sign, decrypts) {
@@ -609,6 +629,29 @@ mod tests {
         decrypt: true,
         backup: false,
     };
+
+    /// gpg's `[A]` subkey, the one SSH uses: it is a signing key for the
+    /// OnlyKey, and never a decryption key.
+    #[test]
+    fn an_authentication_key_signs_and_does_not_decrypt() {
+        let key = |index, sign, auth, encrypt| Candidate {
+            index,
+            key_id: format!("{index:016X}"),
+            fingerprint: String::new(),
+            algorithm: "rsa2048".into(),
+            fits: Some(Fits::Rsa),
+            sign,
+            auth,
+            encrypt,
+            revoked: false,
+        };
+        // A certify-only primary and an [A] RSA subkey.
+        let keys = [key(0, false, false, false), key(1, false, true, false)];
+        let chosen = choose(&keys, slot("RSA1"), SIGN, None).unwrap();
+        assert_eq!(chosen.index, 1);
+        assert!(chosen.describe().contains("authenticate"));
+        assert!(choose(&keys, slot("RSA1"), DECRYPT, None).is_err());
+    }
 
     fn no_passphrase(_: &str) -> Option<Zeroizing<String>> {
         panic!("no passphrase should be asked for")

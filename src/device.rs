@@ -650,6 +650,12 @@ fn await_response<T: HidTransport>(
         };
         match protocol::classify_response(&report) {
             Response::Filler => continue,
+            // A data reply can be a decrypted secret, so only text replies
+            // are logged in full.
+            response @ Response::Data(_) => {
+                tracing::trace!(len = report.len(), "data report received");
+                return Ok(response);
+            }
             response => {
                 tracing::trace!(report = %hex::encode(report), "report received");
                 return Ok(response);

@@ -700,6 +700,10 @@ takes: the Ed25519 key, the ML\-DSA\-65 seed, the X25519 key and the
 ML\-KEM\-768 seed
 .IR "d || z" ,
 32, 32, 32 and 64 bytes.
+Unlike a
+.B curve25519
+key, the X25519 key in the blob is sent as given, in RFC 7748 order, and the
+token clamps it itself.
 A composite key always signs and decrypts, so it takes no usage flags; see
 .B pqc sign
 and
@@ -848,7 +852,8 @@ write a line of hex to standard output, or to
 .B \-o
 .RB ( \-\-out )
 .IR file ,
-which is created readable by its owner only;
+which is made readable by its owner only (an existing file too; a symbolic
+link is refused);
 .B \-\-raw
 writes the bytes themselves, and is refused on a terminal.
 Their input files hold hex (whitespace is ignored) or raw bytes, and

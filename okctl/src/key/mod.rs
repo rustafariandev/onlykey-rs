@@ -423,6 +423,7 @@ fn stored_key_kind(key: &StoredPublicKey) -> Result<(String, Option<PublicKey>)>
         StoredPublicKey::Curve25519(_) => ("curve25519".to_owned(), None),
         StoredPublicKey::MlKem768(_) => ("ml-kem-768".to_owned(), None),
         StoredPublicKey::XWing(_) => ("x-wing".to_owned(), None),
+        StoredPublicKey::CompositePqc => ("pqc-pgp".to_owned(), None),
         StoredPublicKey::Ssh(raw) => {
             let kind = match raw {
                 RawPublicKey::Ed25519(_) => "ed25519".to_owned(),

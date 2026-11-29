@@ -291,20 +291,30 @@ fn read_input(path: &Path, what: &str) -> Result<Vec<u8>> {
     if bytes.len() as u64 > MAX_INPUT_FILE {
         bail!("the {what} is longer than {MAX_INPUT_FILE} bytes");
     }
-    let decoded = decode_input(bytes);
+    let decoded = decode_input(bytes).map_err(|e| anyhow::anyhow!("the {what} {e}"))?;
     if decoded.is_empty() {
         bail!("the {what} is empty");
     }
     Ok(decoded)
 }
 
-fn decode_input(bytes: Vec<u8>) -> Vec<u8> {
+/// Hex (whitespace ignored, an optional `0x`) or else the raw bytes. Text
+/// that is all hex digits but does not decode, such as an odd number of
+/// them, is refused rather than signed or decrypted as text.
+fn decode_input(bytes: Vec<u8>) -> Result<Vec<u8>, &'static str> {
     let digits: Vec<u8> = bytes
         .iter()
         .copied()
         .filter(|b| !b.is_ascii_whitespace())
         .collect();
-    hex::decode(&digits).unwrap_or(bytes)
+    let digits = digits
+        .strip_prefix(b"0x")
+        .or_else(|| digits.strip_prefix(b"0X"))
+        .unwrap_or(&digits);
+    if digits.iter().all(u8::is_ascii_hexdigit) {
+        return hex::decode(digits).map_err(|_| "looks like hex but has an odd number of digits");
+    }
+    Ok(bytes)
 }
 
 /// Refuse raw output to a terminal before the token is asked for anything.
@@ -331,14 +341,25 @@ fn write_output(output: &OutputArgs, bytes: &[u8]) -> Result<()> {
             _ => Ok(()),
         };
     }
+    let shown = output.out.display();
+    // A symlink could send the secret anywhere the link points.
+    if std::fs::symlink_metadata(&output.out).is_ok_and(|m| m.file_type().is_symlink()) {
+        bail!("not writing a secret through the symbolic link {shown}; name the file itself");
+    }
     let mut options = std::fs::File::options();
     options.write(true).create(true).truncate(true);
     #[cfg(unix)]
     std::os::unix::fs::OpenOptionsExt::mode(&mut options, 0o600);
-    options
+    let mut file = options
         .open(&output.out)
-        .and_then(|mut f| f.write_all(&text))
-        .with_context(|| format!("cannot write {}", output.out.display()))
+        .with_context(|| format!("cannot write {shown}"))?;
+    // The mode above applies only to a new file; an existing one is made
+    // owner-only too, before anything is written to it.
+    #[cfg(unix)]
+    file.set_permissions(std::os::unix::fs::PermissionsExt::from_mode(0o600))
+        .with_context(|| format!("cannot make {shown} readable by its owner only"))?;
+    file.write_all(&text)
+        .with_context(|| format!("cannot write {shown}"))
 }
 
 #[cfg(test)]
@@ -454,10 +475,18 @@ mod tests {
 
     #[test]
     fn inputs_are_hex_or_raw() {
-        assert_eq!(decode_input(b"0a0B\n 0c\r\n".to_vec()), [10, 11, 12]);
-        assert_eq!(decode_input(vec![0xff, 0x00, b'a']), [0xff, 0x00, b'a']);
-        // Odd-length hex is taken as raw bytes.
-        assert_eq!(decode_input(b"abc".to_vec()), b"abc");
+        assert_eq!(
+            decode_input(b"0a0B\n 0c\r\n".to_vec()).unwrap(),
+            [10, 11, 12]
+        );
+        assert_eq!(decode_input(b"0x0a0b".to_vec()).unwrap(), [10, 11]);
+        assert_eq!(
+            decode_input(vec![0xff, 0x00, b'a']).unwrap(),
+            [0xff, 0x00, b'a']
+        );
+        // A hex typo is refused, not signed as text.
+        assert!(decode_input(b"abc".to_vec()).is_err());
+        assert_eq!(decode_input(b"not hex".to_vec()).unwrap(), b"not hex");
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("ct");
         std::fs::write(&path, " \n").unwrap();
@@ -493,6 +522,24 @@ mod tests {
             use std::os::unix::fs::PermissionsExt;
             let mode = std::fs::metadata(&out).unwrap().permissions().mode();
             assert_eq!(mode & 0o777, 0o600);
+            // An existing, readable file is made owner-only too.
+            let existing = dir.path().join("existing");
+            std::fs::write(&existing, "old").unwrap();
+            std::fs::set_permissions(&existing, std::fs::Permissions::from_mode(0o644)).unwrap();
+            let into = |out: &std::path::Path| OutputArgs {
+                out: out.to_owned(),
+                raw: false,
+            };
+            write_output(&into(&existing), &[2]).unwrap();
+            let mode = std::fs::metadata(&existing).unwrap().permissions().mode();
+            assert_eq!(mode & 0o777, 0o600);
+            assert_eq!(std::fs::read_to_string(&existing).unwrap(), "02\n");
+            // A symbolic link is refused, and its target left alone.
+            let link = dir.path().join("link");
+            std::os::unix::fs::symlink(&existing, &link).unwrap();
+            let err = write_output(&into(&link), &[3]).unwrap_err().to_string();
+            assert!(err.contains("symbolic link"), "{err}");
+            assert_eq!(std::fs::read_to_string(&existing).unwrap(), "02\n");
         }
     }
 

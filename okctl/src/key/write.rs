@@ -428,6 +428,17 @@ pub fn load(args: &LoadArgs) -> Result<ExitCode> {
             secret.len()
         );
     }
+    if framed {
+        // The firmware's YubiKey-style path also clears the press it asks
+        // for, so say so before the user agrees, not after.
+        eprintln!(
+            "okctl: warning: on this firmware, writing an HMAC key also stops the OnlyKey asking \
+             for a button press on HMAC challenges to {}, so any program on this computer can \
+             then get answers without a touch; `okctl config set hmac-press on` asks again \
+             afterwards (for both HMAC slots)",
+            args.slot
+        );
+    }
     confirm_replace(args.slot, args.yes)?;
     println!(
         "{}",
@@ -435,9 +446,8 @@ pub fn load(args: &LoadArgs) -> Result<ExitCode> {
     );
     if framed {
         eprintln!(
-            "okctl: note: the firmware also stopped asking for a button press on HMAC challenges \
-             to {}; `okctl config set hmac-press on` asks again (for both HMAC slots)",
-            args.slot
+            "okctl: run `okctl config set hmac-press on` (in config mode) to require a button \
+             press again"
         );
     }
     Ok(ExitCode::SUCCESS)
