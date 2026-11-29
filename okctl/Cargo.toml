@@ -21,10 +21,19 @@ zeroize = "1"
 hex = "0.4"
 rand_core = { version = "0.6", features = ["getrandom"] }
 ssh-key = { version = "0.6.7", features = ["ed25519", "p256", "rsa", "encryption"] }
+# OpenPGP key files for `key load --pgp` (rPGP; its RSA, P-256, secp256k1
+# and Curve25519 crates are the ones ssh-key and okagent already use).
+pgp = { version = "=0.21.1", default-features = false }
+rsa = "0.9.10"
 
 [dev-dependencies]
 onlykey-agent = { path = "..", version = "3.0.0", features = ["test-util"] }
 p256 = "0.13"
+# Public keys from loaded OpenPGP secrets, to check them against the file.
+k256 = "0.13"
+ed25519-dalek = "2"
+x25519-dalek = { version = "2", features = ["static_secrets"] }
+serde_json = "1"
 rand_core = { version = "0.6", features = ["getrandom"] }
 tempfile = "3"
 # Backup text with its hash, for `backup verify` tests.

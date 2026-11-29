@@ -5,7 +5,9 @@
 use anyhow::{Context, Result, anyhow, bail};
 use clap::{Args, ValueEnum};
 use onlykey_agent::decrypt::KemKind;
-use onlykey_agent::manage::{EccKeyType, HMAC_FRAME_KEY_LEN, KeySlot, KeyUsage, MAX_HMAC_KEY_LEN};
+use onlykey_agent::manage::{
+    EccKeyType, HMAC_FRAME_KEY_LEN, KeySlot, KeyUsage, MAX_HMAC_KEY_LEN, curve25519_from_rfc7748,
+};
 use onlykey_agent::pqc::COMPOSITE_KEY_LEN;
 use onlykey_agent::ssh_key::PrivateKey;
 use onlykey_agent::ssh_key::private::{KeypairData, RsaKeypair};
@@ -23,6 +25,8 @@ pub enum KeyType {
     Nistp256,
     /// secp256k1. ECC slot.
     Secp256k1,
+    /// Curve25519 (X25519), for decryption and backups only. ECC slot.
+    Curve25519,
     /// ML-KEM-768, for decryption only. ECC slot; firmware 3.1.0 or later.
     #[value(name = "ml-kem-768")]
     MlKem768,
@@ -54,7 +58,17 @@ impl KeyType {
             KeyType::Ed25519 => Some(EccKeyType::Ed25519),
             KeyType::Nistp256 => Some(EccKeyType::NistP256),
             KeyType::Secp256k1 => Some(EccKeyType::Secp256k1),
+            KeyType::Curve25519 => Some(EccKeyType::Curve25519),
             _ => None,
+        }
+    }
+
+    pub(super) fn from_ecc(kind: EccKeyType) -> KeyType {
+        match kind {
+            EccKeyType::Ed25519 => KeyType::Ed25519,
+            EccKeyType::NistP256 => KeyType::Nistp256,
+            EccKeyType::Secp256k1 => KeyType::Secp256k1,
+            EccKeyType::Curve25519 => KeyType::Curve25519,
         }
     }
 
@@ -101,8 +115,20 @@ impl UsageArgs {
 
     /// The usage for a key of `kind`: ECC and RSA keys need one, and the
     /// others take none.
-    fn for_kind(self, kind: KeyType) -> Result<KeyUsage> {
+    pub(super) fn for_kind(self, kind: KeyType) -> Result<KeyUsage> {
         match kind {
+            KeyType::Curve25519 => {
+                if self.sign {
+                    bail!(
+                        "curve25519 keys cannot sign, only decrypt: take --decrypt or --backup \
+                         (an ed25519 key signs, and decrypts as X25519 too)"
+                    );
+                }
+                if !self.any() {
+                    bail!("say what the curve25519 key is for: --decrypt, --backup or both");
+                }
+                Ok(self.usage())
+            }
             KeyType::Ed25519 | KeyType::Nistp256 | KeyType::Secp256k1 | KeyType::Rsa => {
                 if !self.any() {
                     bail!(
@@ -138,8 +164,8 @@ pub struct GenerateArgs {
     #[arg(value_name = "SLOT")]
     pub slot: Slot,
 
-    /// Kind of key: ed25519, nistp256, secp256k1, ml-kem-768 or x-wing,
-    /// which the token generates, or rsa, which okctl generates.
+    /// Kind of key: ed25519, nistp256, secp256k1, curve25519, ml-kem-768 or
+    /// x-wing, which the token generates, or rsa, which okctl generates.
     #[arg(long = "type", value_enum, value_name = "TYPE")]
     pub kind: KeyType,
 
@@ -163,21 +189,47 @@ pub struct LoadArgs {
     #[arg(value_name = "SLOT")]
     pub slot: KeySlot,
 
-    /// Kind of key, which must suit the slot.
-    #[arg(long = "type", value_enum, value_name = "TYPE")]
-    pub kind: KeyType,
+    /// Kind of key, which must suit the slot. Not with --pgp, where the key
+    /// file says.
+    #[arg(
+        long = "type",
+        value_enum,
+        value_name = "TYPE",
+        required_unless_present = "pgp",
+        conflicts_with = "pgp"
+    )]
+    pub kind: Option<KeyType>,
 
     #[command(flatten)]
     pub usage: UsageArgs,
 
     /// File holding the private key as hex (whitespace ignored), or `-` for
-    /// standard input: 32 bytes for an ECC key (an Ed25519 seed or a scalar)
+    /// standard input: 32 bytes for an ECC key (an Ed25519 seed, a scalar,
+    /// or an X25519 key in RFC 7748 order, as WireGuard and age write it)
     /// or the seed of an ML-KEM or X-Wing key, the primes p || q for RSA
     /// (256 bytes for RSA-2048, 512 for RSA-4096), up to 32 bytes for
     /// HMAC, and the 160-byte seed blob of a composite PQC key (what
-    /// onlykey-cli's `setkey PQCn p` takes). An OpenSSH key file goes in with `okctl key import` instead.
-    #[arg(value_name = "FILE")]
-    pub file: PathBuf,
+    /// onlykey-cli's `setkey PQCn p` takes). An OpenSSH key file goes in
+    /// with `okctl key import` instead.
+    #[arg(
+        value_name = "FILE",
+        required_unless_present = "pgp",
+        conflicts_with = "pgp"
+    )]
+    pub file: Option<PathBuf>,
+
+    /// Load a key from an armored OpenPGP private key file (`-` for standard
+    /// input), as `gpg --armor --export-secret-keys` writes it, instead: the
+    /// primary key or subkey that suits the slot (RSA or ECC) and the usage
+    /// (--sign, or --decrypt and --backup, which decrypt). Its passphrase,
+    /// if it has one, is asked for on the terminal.
+    #[arg(long, value_name = "FILE")]
+    pub pgp: Option<PathBuf>,
+
+    /// With --pgp, the key to load, by key ID or fingerprint, when more than
+    /// one suits or to load one whose key flags do not.
+    #[arg(long, value_name = "KEYID")]
+    pub pgp_key: Option<String>,
 
     /// Write without asking for confirmation.
     #[arg(short, long)]
@@ -350,9 +402,24 @@ fn generate_into<T: HidTransport>(
 }
 
 pub fn load(args: &LoadArgs) -> Result<ExitCode> {
-    let usage = args.usage.for_kind(args.kind)?;
-    let secret = read_hex_key(&args.file)?;
-    check_load(args.slot, args.kind, &secret)?;
+    if let Some(pgp) = &args.pgp {
+        return super::pgp::load(
+            args.slot,
+            pgp,
+            args.pgp_key.as_deref(),
+            args.usage,
+            args.yes,
+        );
+    }
+    if args.pgp_key.is_some() {
+        bail!("--pgp-key picks a key in an OpenPGP key file, so it needs --pgp");
+    }
+    let (Some(kind), Some(file)) = (args.kind, &args.file) else {
+        bail!("say which kind of key with --type, and give the key file");
+    };
+    let usage = args.usage.for_kind(kind)?;
+    let secret = read_hex_key(file)?;
+    check_load(args.slot, kind, &secret)?;
     let mut device = OnlyKey::open_with_timeouts(Timeouts::default())?;
     let framed = matches!(args.slot, KeySlot::Hmac(_)) && hmac_goes_framed(&device);
     if framed && secret.len() > HMAC_FRAME_KEY_LEN {
@@ -364,7 +431,7 @@ pub fn load(args: &LoadArgs) -> Result<ExitCode> {
     confirm_replace(args.slot, args.yes)?;
     println!(
         "{}",
-        load_into(&mut device, args.slot, args.kind, usage, &secret)?
+        load_into(&mut device, args.slot, kind, usage, &secret)?
     );
     if framed {
         eprintln!(
@@ -396,6 +463,7 @@ fn check_load(slot: KeySlot, kind: KeyType, secret: &[u8]) -> Result<()> {
             KeyType::Ed25519
                 | KeyType::Nistp256
                 | KeyType::Secp256k1
+                | KeyType::Curve25519
                 | KeyType::MlKem768
                 | KeyType::XWing
         ) | (KeySlot::Rsa(_), KeyType::Rsa | KeyType::PqcPgp)
@@ -447,6 +515,13 @@ fn load_into<T: HidTransport>(
             let seed: &[u8; 32] = secret.try_into().context("an ECC key is 32 bytes")?;
             match (kind.kem(), kind.ecc()) {
                 (Some(kem), _) => device.set_kem_key(ecc, kem, seed)?,
+                // Given as RFC 7748 has it; the firmware keeps it reversed.
+                (_, Some(EccKeyType::Curve25519)) => device.set_ecc_key(
+                    ecc,
+                    EccKeyType::Curve25519,
+                    usage,
+                    &curve25519_from_rfc7748(seed),
+                )?,
                 (_, Some(ecc_type)) => device.set_ecc_key(ecc, ecc_type, usage, seed)?,
                 _ => bail!("{slot} cannot hold {} keys", kind.name()),
             }
@@ -524,7 +599,7 @@ pub fn label(args: &LabelArgs) -> Result<ExitCode> {
 }
 
 /// Warn that writing into `slot` replaces its key, and ask unless `yes`.
-fn confirm_replace(slot: KeySlot, yes: bool) -> Result<()> {
+pub(super) fn confirm_replace(slot: KeySlot, yes: bool) -> Result<()> {
     eprintln!(
         "okctl: warning: this writes a key into {slot} and replaces any key already there, \
          which cannot be recovered. The OnlyKey must be in config mode."
@@ -776,6 +851,82 @@ mod tests {
         ok.into_transport().assert_done();
     }
 
+    /// A curve25519 key is given as RFC 7748 has it, and goes in reversed
+    /// and clamped, as type 4; the token can generate one too.
+    #[test]
+    fn curve25519_keys_are_loaded_reversed_and_generated() {
+        let rfc7748: Vec<u8> = (1..=32).collect();
+        let mut stored: Vec<u8> = (1..=32).rev().collect();
+        stored[0] = (stored[0] & 0x7F) | 0x40;
+        stored[31] &= 0xF8;
+        let mut ok = device(vec![
+            setpriv(107, 4 | 0x20, &stored),
+            Step::Reply(text("Successfully set ECC Key")),
+            setpriv(108, 4 | 0x80 | 0x20, &[0xFF; 32]),
+            Step::Reply(text("Successfully set ECC Key")),
+        ]);
+        let decrypt = UsageArgs {
+            decrypt: true,
+            ..UsageArgs::default()
+        };
+        assert!(check_load("ECC7".parse().unwrap(), KeyType::Curve25519, &rfc7748).is_ok());
+        load_into(
+            &mut ok,
+            "ECC7".parse().unwrap(),
+            KeyType::Curve25519,
+            decrypt.for_kind(KeyType::Curve25519).unwrap(),
+            &rfc7748,
+        )
+        .unwrap();
+        generate_into(&mut ok, ecc("ECC8"), KeyType::Curve25519, KeyUsage::BACKUP).unwrap();
+        ok.into_transport().assert_done();
+        let sign = UsageArgs {
+            sign: true,
+            decrypt: true,
+            ..UsageArgs::default()
+        };
+        let err = sign.for_kind(KeyType::Curve25519).unwrap_err().to_string();
+        assert!(err.contains("cannot sign"), "{err}");
+        let err = UsageArgs::default()
+            .for_kind(KeyType::Curve25519)
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("--decrypt"), "{err}");
+    }
+
+    #[test]
+    fn pgp_loads_are_parsed() {
+        let cli = Cli::try_parse_from([
+            "okctl",
+            "key",
+            "load",
+            "ECC2",
+            "--pgp",
+            "key.asc",
+            "--decrypt",
+            "--pgp-key",
+            "456C75587E57D56D",
+        ])
+        .unwrap();
+        let Cmd::Key(KeyCmd::Load(args)) = cli.command else {
+            panic!("expected key load");
+        };
+        assert_eq!(args.pgp, Some(PathBuf::from("key.asc")));
+        assert_eq!(args.pgp_key.as_deref(), Some("456C75587E57D56D"));
+        assert_eq!((args.kind, args.file), (None, None));
+        // --pgp takes no --type or hex file, and without it both are needed.
+        for bad in [
+            &[
+                "okctl", "key", "load", "ECC2", "--pgp", "k", "--type", "ed25519",
+            ][..],
+            &["okctl", "key", "load", "ECC2", "--pgp", "k", "hex"],
+            &["okctl", "key", "load", "ECC2", "--type", "ed25519"],
+            &["okctl", "key", "load", "ECC2", "--sign"],
+        ] {
+            assert!(Cli::try_parse_from(bad).is_err(), "{bad:?}");
+        }
+    }
+
     #[test]
     fn hmac_keys_go_framed_on_firmware_310() {
         assert!(hmac_goes_framed(&device(vec![])));
@@ -936,7 +1087,7 @@ mod tests {
             panic!("expected key load");
         };
         assert_eq!(args.slot, "HMAC2".parse().unwrap());
-        assert_eq!(args.file, PathBuf::from("-"));
+        assert_eq!(args.file, Some(PathBuf::from("-")));
         let cli = Cli::try_parse_from([
             "okctl", "key", "generate", "RSA1", "--type", "rsa", "--bits", "4096", "--sign",
         ])

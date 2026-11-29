@@ -574,6 +574,31 @@ pub enum EccKeyType {
     Ed25519 = 1,
     NistP256 = 2,
     Secp256k1 = 3,
+    /// X25519, for decryption only: the firmware cannot sign with it. The
+    /// firmware keeps the scalar big-endian, the byte order of an OpenPGP
+    /// Curve25519 key, and so reversed from RFC 7748 (see
+    /// [`curve25519_from_rfc7748`]).
+    Curve25519 = 4,
+}
+
+/// The 32 bytes the firmware stores for the X25519 private key `key`, given
+/// as RFC 7748, WireGuard, age and libsodium write it (little-endian):
+/// clamped, as X25519 uses it, and reversed. The firmware does not clamp
+/// a Curve25519 key itself, so an unclamped one would decrypt as some other
+/// key.
+pub fn curve25519_from_rfc7748(key: &[u8; 32]) -> Zeroizing<[u8; 32]> {
+    let mut stored = Zeroizing::new(*key);
+    stored.reverse();
+    clamp_curve25519(&mut stored);
+    stored
+}
+
+/// Clamp a big-endian X25519 scalar as RFC 7748 does: the three low bits
+/// cleared, the top bit cleared and the next one set. This is what the
+/// firmware does to a Curve25519 key it generates.
+fn clamp_curve25519(stored: &mut [u8; 32]) {
+    stored[31] &= 0xF8;
+    stored[0] = (stored[0] & 0x7F) | 0x40;
 }
 
 impl From<Curve> for EccKeyType {
@@ -668,6 +693,9 @@ pub enum StoredPublicKey {
     Ssh(RawPublicKey),
     /// A secp256k1 key, which SSH has no algorithm for: `X || Y`.
     Secp256k1([u8; 64]),
+    /// A Curve25519 key, for decryption: its X25519 public key (RFC 7748
+    /// byte order).
+    Curve25519([u8; 32]),
     /// An ML-KEM-768 key (1184 bytes), for [`crate::decrypt`].
     MlKem768(Vec<u8>),
     /// An X-Wing key (1216 bytes), for [`crate::decrypt`].
@@ -748,10 +776,7 @@ impl<T: HidTransport> OnlyKey<T> {
             }),
             Slot::Ecc(_) => self.await_data(timeout).and_then(|report| {
                 match protocol::pubkey_report_curve(&report) {
-                    Curve::Ed25519 => Ok(StoredPublicKey::Ssh(protocol::parse_pubkey_report(
-                        Curve::Ed25519,
-                        &report,
-                    ))),
+                    Curve::Ed25519 => self.ed25519_or_curve25519(slot, &report),
                     // P-256 and secp256k1 replies look alike; only a point
                     // on P-256 is a P-256 key.
                     Curve::NistP256 => {
@@ -787,6 +812,33 @@ impl<T: HidTransport> OnlyKey<T> {
             Err(e) if is_empty_slot_error(&e) => Ok(None),
             Err(e) => Err(e),
         }
+    }
+
+    /// Tell an Ed25519 slot from a Curve25519 one, whose 32-byte public keys
+    /// look alike. Asked with key type 4 in the tag byte, the firmware gives
+    /// an Ed25519 slot's seed as an X25519 key instead, a different public
+    /// key; a Curve25519 slot answers as before.
+    fn ed25519_or_curve25519(
+        &mut self,
+        slot: Slot,
+        report: &Report,
+    ) -> Result<StoredPublicKey, DeviceError> {
+        let RawPublicKey::Ed25519(first) = protocol::parse_pubkey_report(Curve::Ed25519, report)
+        else {
+            unreachable!("an Ed25519 reply is an Ed25519 key");
+        };
+        self.write_reports(&[protocol::getpubkey_report(
+            slot.device_slot(),
+            EccKeyType::Curve25519 as u8,
+            &[0; 32],
+        )])?;
+        let timeout = self.timeouts().pubkey;
+        let again = self.await_data(timeout)?;
+        Ok(if again[..32] == first {
+            StoredPublicKey::Curve25519(first)
+        } else {
+            StoredPublicKey::Ssh(RawPublicKey::Ed25519(first))
+        })
     }
 
     /// The labels of the twelve button slots, in wire order (1a to 6a, then
@@ -887,9 +939,9 @@ impl<T: HidTransport> OnlyKey<T> {
         }
     }
 
-    /// Store a 32-byte ECC private key (an Ed25519 seed or a P-256 or
-    /// secp256k1 scalar) in `slot`, replacing what it holds. Needs config
-    /// mode.
+    /// Store a 32-byte ECC private key (an Ed25519 seed, a P-256 or
+    /// secp256k1 scalar, or a big-endian Curve25519 scalar, which is clamped
+    /// first) in `slot`, replacing what it holds. Needs config mode.
     pub fn set_ecc_key(
         &mut self,
         slot: EccSlot,
@@ -897,10 +949,14 @@ impl<T: HidTransport> OnlyKey<T> {
         usage: KeyUsage,
         secret: &[u8; 32],
     ) -> Result<String, DeviceError> {
+        let mut secret = Zeroizing::new(*secret);
+        if kind == EccKeyType::Curve25519 {
+            clamp_curve25519(&mut secret);
+        }
         if secret.starts_with(&GENERATE_MARKER) {
             return Err(ManageError::GenerateMarker.into());
         }
-        self.write_ecc_slot(slot, kind, usage, secret)
+        self.write_ecc_slot(slot, kind, usage, &secret)
     }
 
     /// Have the token generate a fresh key in `slot`, replacing what it
@@ -1658,6 +1714,45 @@ mod tests {
         ok.into_transport().assert_done();
     }
 
+    /// A Curve25519 key goes in as type 4, clamped as the firmware clamps
+    /// the ones it generates; the firmware stores it big-endian.
+    #[test]
+    fn curve25519_keys_are_clamped_and_stored_big_endian() {
+        let little_endian: [u8; 32] = std::array::from_fn(|i| 0xF0 | i as u8);
+        let stored = curve25519_from_rfc7748(&little_endian);
+        let mut expected: [u8; 32] = std::array::from_fn(|i| 0xF0 | (31 - i) as u8);
+        expected[0] = 0x7F; // 0xFF with the top bit cleared and the next set
+        expected[31] = 0xF0; // 0xF0 with the low three bits cleared
+        assert_eq!(*stored, expected);
+        let setpriv = |payload: &[u8]| {
+            Step::ExpectWrite(
+                protocol::encode_report(Opcode::SetPriv, Some(105), Some(4 | 0x20), payload)
+                    .unwrap(),
+            )
+        };
+        let mut unclamped = expected;
+        unclamped[0] = 0xBF;
+        unclamped[31] = 0xF7;
+        let mut ok = device(vec![
+            setpriv(&expected),
+            Step::Reply(text("Successfully set ECC Key")),
+            setpriv(&expected),
+            Step::Reply(text("Successfully set ECC Key")),
+            setpriv(&[0xFF; 32]),
+            Step::Reply(text("Successfully set ECC Key")),
+        ]);
+        let slot = EccSlot::new(5).unwrap();
+        ok.set_ecc_key(slot, EccKeyType::Curve25519, KeyUsage::DECRYPT, &stored)
+            .unwrap();
+        // A key loaded unclamped is clamped on the way.
+        ok.set_ecc_key(slot, EccKeyType::Curve25519, KeyUsage::DECRYPT, &unclamped)
+            .unwrap();
+        // Clamping keeps a key from reading as the generate marker.
+        ok.generate_ecc_key(slot, EccKeyType::Curve25519, KeyUsage::DECRYPT)
+            .unwrap();
+        ok.into_transport().assert_done();
+    }
+
     #[test]
     fn kem_keys_are_read_whole_and_told_apart() {
         let request = |slot: u8| Step::ExpectWrite(protocol::getpubkey_report(slot, 0, &[0; 32]));
@@ -1715,7 +1810,24 @@ mod tests {
         .try_into()
         .unwrap();
         let modulus: Vec<Report> = (0..4u8).map(|i| [0xA0 | i; 64]).collect();
-        let mut steps = vec![request(101), Step::Reply(ed25519)];
+        // Asked again with type 4, an Ed25519 slot answers with another key
+        // and a Curve25519 slot with the same one.
+        let as_curve25519 =
+            |slot: u8| Step::ExpectWrite(protocol::getpubkey_report(slot, 4, &[0; 32]));
+        let mut x25519 = [0u8; 64];
+        x25519[..32].fill(0x17);
+        let mut steps = vec![
+            request(101),
+            Step::Reply(ed25519),
+            as_curve25519(101),
+            Step::Reply(x25519),
+        ];
+        steps.extend([
+            request(105),
+            Step::Reply(x25519),
+            as_curve25519(105),
+            Step::Reply(x25519),
+        ]);
         steps.extend([request(102), Step::Reply(p256)]);
         steps.extend([request(103), Step::Reply(k1)]);
         steps.extend([
@@ -1740,6 +1852,10 @@ mod tests {
         assert_eq!(
             ok.stored_public_key(ecc(1)).unwrap(),
             Some(StoredPublicKey::Ssh(RawPublicKey::Ed25519([0x42; 32])))
+        );
+        assert_eq!(
+            ok.stored_public_key(ecc(5)).unwrap(),
+            Some(StoredPublicKey::Curve25519([0x17; 32]))
         );
         assert_eq!(
             ok.stored_public_key(ecc(2)).unwrap(),

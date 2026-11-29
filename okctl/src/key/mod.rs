@@ -1,5 +1,6 @@
 //! `okctl key`: the keys in the OnlyKey's RSA, ECC and HMAC slots.
 
+mod pgp;
 mod write;
 
 use anyhow::{Context, Result, anyhow, bail};
@@ -27,8 +28,9 @@ pub enum KeyCmd {
     /// Have the OnlyKey generate a key in an ECC slot; the private key never
     /// leaves it. Needs config mode. Any key already in the slot is replaced.
     Generate(write::GenerateArgs),
-    /// Write a private key given in hex into an ECC, RSA or HMAC slot. Needs
-    /// config mode. Any key already in the slot is replaced.
+    /// Write a private key, given in hex or as an OpenPGP key file, into an
+    /// ECC, RSA or HMAC slot. Needs config mode. Any key already in the slot
+    /// is replaced.
     Load(write::LoadArgs),
     /// Erase the key in a slot, and its label. Needs config mode.
     Wipe(write::WipeArgs),
@@ -413,11 +415,12 @@ fn slot_lines<T: HidTransport>(
 }
 
 /// A stored key's type as `key list` shows it (`ed25519`, `nistp256`,
-/// `rsa-2048`, `rsa-4096`, `secp256k1`, `ml-kem-768` or `x-wing`), and its SSH public key when SSH
-/// has an algorithm for it.
+/// `rsa-2048`, `rsa-4096`, `secp256k1`, `curve25519`, `ml-kem-768` or
+/// `x-wing`), and its SSH public key when SSH has an algorithm for it.
 fn stored_key_kind(key: &StoredPublicKey) -> Result<(String, Option<PublicKey>)> {
     Ok(match key {
         StoredPublicKey::Secp256k1(_) => ("secp256k1".to_owned(), None),
+        StoredPublicKey::Curve25519(_) => ("curve25519".to_owned(), None),
         StoredPublicKey::MlKem768(_) => ("ml-kem-768".to_owned(), None),
         StoredPublicKey::XWing(_) => ("x-wing".to_owned(), None),
         StoredPublicKey::Ssh(raw) => {
@@ -681,10 +684,18 @@ mod tests {
         for slot in 2..=4 {
             steps.extend([getpubkey(slot), empty("RSA")]);
         }
+        // An Ed25519 reply is asked again as Curve25519: an Ed25519 slot
+        // then answers with another key, a Curve25519 slot with the same.
+        let as_curve25519 = |slot: u8| Step::ExpectWrite(getpubkey_report(slot, 4, &[0; 32]));
+        let mut x25519 = [0u8; 64];
+        x25519[..32].fill(0x17);
         steps.extend([getpubkey(101), Step::Reply(ed25519)]);
+        steps.extend([as_curve25519(101), Step::Reply(x25519)]);
         steps.extend([getpubkey(102), Step::Reply(p256)]);
         steps.extend([getpubkey(103), Step::Reply(k1)]);
-        for slot in 104..=116 {
+        steps.extend([getpubkey(104), Step::Reply(x25519)]);
+        steps.extend([as_curve25519(104), Step::Reply(x25519)]);
+        for slot in 105..=116 {
             steps.extend([getpubkey(slot), empty("ECC")]);
         }
         let timeouts = Timeouts {
@@ -718,16 +729,18 @@ mod tests {
         let p = fingerprint(RawPublicKey::NistP256(p256));
         let w = rsa.len();
         assert_eq!(lines.len(), 21);
+        // `curve25519` widens the type column by one.
         assert_eq!(
             lines[0],
-            format!("SLOT   TYPE       {:<w$}  LABEL", "FINGERPRINT")
+            format!("SLOT   TYPE        {:<w$}  LABEL", "FINGERPRINT")
         );
-        assert_eq!(lines[1], format!("RSA1   rsa-2048   {rsa:<w$}  backup"));
-        assert_eq!(lines[2], "RSA2   empty      -");
-        assert_eq!(lines[5], format!("ECC1   ed25519    {ed:<w$}  deploy key"));
-        assert_eq!(lines[6], format!("ECC2   nistp256   {p}"));
-        assert_eq!(lines[7], format!("ECC3   secp256k1  {:<w$}  wallet", "-"));
-        assert_eq!(lines[20], "ECC16  empty      -");
+        assert_eq!(lines[1], format!("RSA1   rsa-2048    {rsa:<w$}  backup"));
+        assert_eq!(lines[2], "RSA2   empty       -");
+        assert_eq!(lines[5], format!("ECC1   ed25519     {ed:<w$}  deploy key"));
+        assert_eq!(lines[6], format!("ECC2   nistp256    {p}"));
+        assert_eq!(lines[7], format!("ECC3   secp256k1   {:<w$}  wallet", "-"));
+        assert_eq!(lines[8], "ECC4   curve25519  -");
+        assert_eq!(lines[20], "ECC16  empty       -");
     }
 
     #[test]
@@ -787,6 +800,8 @@ mod tests {
             Step::Timeout,
             Step::ExpectWrite(getpubkey_report(102, 0, &[0; 32])),
             Step::Reply(ed25519),
+            Step::ExpectWrite(getpubkey_report(102, 4, &[0; 32])),
+            Step::Reply(std::array::from_fn(|i| i as u8)),
             Step::ExpectWrite(getpubkey_report(3, 0, &[0; 32])),
             Step::Reply(text("Error no RSA Private Key set in this slot")),
         ];

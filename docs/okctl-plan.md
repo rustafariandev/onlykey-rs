@@ -52,8 +52,8 @@ Also for Phase 2, found while moving `key load`:
 | onlykey-cli | okctl | Missing |
 | --- | --- | --- |
 | `setkey HMAC1 h ...` on firmware 3.1.0 | `okctl key load HMAC1 --type hmac` (done) | 3.1.0 refuses HMAC keys over OKSETPRIV ("reserved slot"); `set_hmac_key` then writes them as YubiKey-style frames in feature reports on the keyboard interface (`HidTransport::write_feature`), as ykpersonalize does. The OnlyKey app sends only OKSETPRIV, so 3.1.0 refuses it too |
-| `setkey ECCn c ...` | `okctl key load --type curve25519` | `EccKeyType` has no Curve25519 (type 4), and `key list` would need to tell it from Ed25519 |
-| `loadkey FILE` (OpenPGP) | `okctl key load --pgp FILE` | parsing OpenPGP private keys; onlykey-cli uses a Node.js bridge |
+| `setkey ECCn c ...` | `okctl key load ECCn --type curve25519` and `key generate --type curve25519` (done) | Done: `EccKeyType::Curve25519` (type 4), decrypt and backup only. The hex key is RFC 7748 order and is reversed and clamped for the firmware, which keeps it big-endian (onlykey-cli sends it as given). `key list` tells it from Ed25519 by asking again with type 4 in the tag byte: an Ed25519 slot then answers with the seed's X25519 key, a Curve25519 slot with the same key |
+| `loadkey FILE` (OpenPGP) | `okctl key load SLOT --pgp FILE [--pgp-key KEYID]` (done) | Done, with rPGP (`pgp` 0.21.1): RSA p and q, Ed25519 seeds, cv25519/X25519 as Curve25519, NIST P-256 and secp256k1 scalars. Picks the key (primary or subkey) whose flags suit the usage and whose kind suits the slot, where onlykey-cli and the app load the primary key. rPGP cannot read ECDH secp256k1 subkeys, which are left out. Composite PQC keys are not taken |
 
 ### Phase 3: new protocol work, more risk
 

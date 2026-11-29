@@ -72,6 +72,19 @@ okctl \- set up and manage an OnlyKey hardware token
 .YS
 .SY okctl
 .RI [ options ]
+.B key load
+.I slot
+.B \-\-pgp
+.I file
+.RB [ \-\-pgp\-key
+.IR keyid ]
+.RB [ \-\-sign ]
+.RB [ \-\-decrypt ]
+.RB [ \-\-backup ]
+.RB [ \-y ]
+.YS
+.SY okctl
+.RI [ options ]
 .B key wipe
 .I slot
 .RB [ \-y ]
@@ -278,6 +291,7 @@ Each line then also has the key type
 .RB ( ed25519 ,
 .BR nistp256 ,
 .BR secp256k1 ,
+.BR curve25519 ,
 .BR ml\-kem\-768 ,
 .BR x\-wing ,
 .BR rsa\-2048 ,
@@ -291,8 +305,10 @@ With
 each line also has the SHA256 fingerprint of the slot's public key, after
 the key type
 .RB ( \-
-for an empty slot, or a secp256k1, ML-KEM or X-Wing key, which SSH cannot
-use).
+for an empty slot, or a secp256k1, Curve25519, ML-KEM or X-Wing key, which
+SSH cannot use).
+A Curve25519 slot answers like an Ed25519 one, so okctl asks such a slot a
+second time, as Curve25519, to tell them apart.
 The fingerprint is the one
 .B ssh\-keygen \-l
 prints for the key
@@ -538,6 +554,7 @@ is
 .BR ed25519 ,
 .BR nistp256 ,
 .BR secp256k1 ,
+.BR curve25519 ,
 .B ml\-kem\-768
 or
 .B x\-wing
@@ -546,7 +563,9 @@ An ECC key needs
 .B \-\-sign
 (which okagent needs),
 .BR \-\-decrypt ,
-or both.
+or both; a curve25519 key only decrypts, so it takes
+.B \-\-decrypt
+alone.
 .B \-\-backup
 is refused: a backup key made here would exist only on this token, so its
 backups could never be restored to another; load a backup key you keep a
@@ -583,6 +602,7 @@ an ECC slot for
 .BR ed25519 ,
 .BR nistp256 ,
 .BR secp256k1 ,
+.BR curve25519 ,
 .B ml\-kem\-768
 or
 .B x\-wing
@@ -604,9 +624,10 @@ for
 (or
 .B \-
 for standard input) holds the key in hex, whitespace ignored: 32 bytes for an
-ECC key (an Ed25519 seed or a scalar) and for the seed of an ML-KEM or X-Wing
-key, the primes p || q for RSA (256 bytes for RSA-2048, 512 for RSA-4096),
-up to 32 bytes for HMAC, and for
+ECC key (an Ed25519 seed, a scalar, or an X25519 private key in RFC 7748
+order, as WireGuard and age write it; okctl reverses and clamps it for the
+token) and for the seed of an ML-KEM or X-Wing key, the primes p || q for RSA
+(256 bytes for RSA-2048, 512 for RSA-4096), up to 32 bytes for HMAC, and for
 .B pqc\-pgp
 (a composite post\-quantum OpenPGP key, firmware 3.1.0 or later) the
 160\-byte seed blob onlykey\-cli's
@@ -628,6 +649,11 @@ and
 .BR \-\-backup ,
 which makes the key the backup key: the token encrypts its backups to it,
 and restoring them needs the same key, so keep a copy.
+A curve25519 key cannot sign, so it takes
+.B \-\-decrypt
+or
+.B \-\-backup
+only.
 An OpenSSH key file goes in with
 .B key import
 instead.
@@ -640,6 +666,43 @@ Such firmware also stops asking for a button press on challenges to that
 slot;
 .B okctl config set hmac\-press on
 asks again, for both HMAC slots.
+.TP
+.BI "key load " "slot " \-\-pgp " file"
+Write a key from the armored OpenPGP private key in
+.I file
+(or
+.B \-
+for standard input), as
+.B gpg \-\-armor \-\-export\-secret\-keys
+writes it, into the RSA or ECC slot
+.IR slot ;
+the key file says its type, so there is no
+.BR \-\-type .
+An OpenPGP key is a primary key and subkeys; okctl loads the one whose key
+flags suit the usage
+.RB ( \-\-sign
+a signing key,
+.B \-\-decrypt
+and
+.B \-\-backup
+an encryption key) and whose kind suits the slot: RSA-2048 or RSA-4096 (its
+primes p and q) in
+.B RSA1
+to
+.BR RSA4 ,
+and ed25519 (its seed), cv25519 or x25519 (as a curve25519 key), nistp256
+or secp256k1 (its scalar) in
+.B ECC1
+to
+.BR ECC16 .
+Revoked subkeys are passed over.
+When no key or more than one suits, okctl lists them;
+.BI \-\-pgp\-key " keyid"
+names one, by key ID or fingerprint, and loads it whatever its key flags.
+The OnlyKey app and onlykey-cli load the primary key instead.
+A protected key's passphrase is asked for on the terminal.
+okctl cannot read ECDH subkeys on secp256k1, and leaves them out with a
+warning.
 .TP
 .BI "key wipe " slot
 Erase the key in
