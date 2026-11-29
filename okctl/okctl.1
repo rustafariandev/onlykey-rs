@@ -4,6 +4,21 @@ okctl \- set up and manage an OnlyKey hardware token
 .SH SYNOPSIS
 .SY okctl
 .RI [ options ]
+.B status
+.YS
+.SY okctl
+.RI [ options ]
+.B slot list
+.YS
+.SY okctl
+.RI [ options ]
+.B key list
+.RB [ \-f ]
+.RB [ \-p ]
+.RI [ slot .\|.\|.]
+.YS
+.SY okctl
+.RI [ options ]
 .B backup restore
 .RB [ \-y ]
 .I file
@@ -31,6 +46,87 @@ with its commands grouped by what they act on.
 Signing with the token's keys, as an SSH agent, is
 .BR okagent (1)'s.
 .SH COMMANDS
+.TP
+.B status
+Print the lock state of the attached OnlyKey and, once it is unlocked, its
+firmware version.
+.TP
+.B slot list
+List the twelve button slots with their labels, by button:
+.BR 1a ,
+.BR 1b ,
+.BR 2a ,
+and so on, where
+.B a
+is a short press and
+.B b
+a long one.
+The token must be unlocked.
+With the second profile active the token answers for that profile's slots.
+.TP
+.BI "key list \fR[\fB\-f\fR] [\fB\-p\fR] " [ slot \fR.\|.\|.]
+List the stored-key slots of the attached OnlyKey, one per line under a header
+line naming the columns: the named
+slots
+.RB ( RSA1
+to
+.BR RSA4 ,
+.B ECC1
+to
+.BR ECC16 ,
+or a bare number for an ECC slot) in the order given, or RSA1 to RSA4 and then
+ECC1 to ECC16 when none is named.
+.B key list
+alone prints each slot and the label the OnlyKey app gave it, and reads
+nothing but the labels.
+Whether a slot holds a key, and of which type, is known only by asking the
+slot for its public key, which
+.B \-f
+and
+.B \-p
+do.
+Each line then also has the key type
+.RB ( ed25519 ,
+.BR nistp256 ,
+.BR secp256k1 ,
+.BR ml\-kem\-768 ,
+.BR x\-wing ,
+.BR rsa\-2048 ,
+.BR rsa\-4096 ,
+or
+.B empty
+when the slot holds no key), between the slot and the label.
+With
+.B \-f
+.RB ( \-\-fingerprint )
+each line also has the SHA256 fingerprint of the slot's public key, after
+the key type
+.RB ( \-
+for an empty slot, or a secp256k1, ML-KEM or X-Wing key, which SSH cannot
+use).
+The fingerprint is the one
+.B ssh\-keygen \-l
+prints for the key
+.BR okagent (1)
+serves from that slot with its
+.B \-\-slot
+option.
+With
+.B \-p
+.RB ( \-\-public\-key )
+each slot holding an SSH key is followed by an indented line with its public
+key in
+.I authorized_keys
+form.
+The token must be unlocked.
+With
+.B \-f
+or
+.B \-p
+it flashes red once for each empty slot, as it does whenever an empty slot is
+asked for its key, and okctl says so on standard error before asking; the
+firmware offers no other way to tell an empty slot from a full one, so naming
+the slots of interest avoids asking the rest.
 .TP
 .BI "backup restore " file
 Restore a backup onto the token, as the OnlyKey app's Restore tab does.
@@ -104,12 +200,12 @@ writes without asking, and without a terminal to ask on okctl stops unless
 is given.
 The token signs with the new key only once it has left config mode (hold
 button 3, or replug it, and enter the PIN);
-.B okagent slots \-f
+.B okctl key list \-f
 then shows the key.
 .IP
 .B \-\-label
 also sets the slot's label (at most 16 bytes), as
-.B okagent slots
+.B key list
 shows it.
 The old key cannot be recovered once replaced, and okctl keeps no copy of
 the new one, so keep
@@ -148,6 +244,16 @@ Print help.
 .TP
 .BR \-V ", " \-\-version
 Print the version.
+.TP
+.BR \-f ", " \-\-fingerprint
+For
+.BR "key list" :
+show each key's SHA256 fingerprint.
+.TP
+.BR \-p ", " \-\-public\-key
+For
+.BR "key list" :
+show each key's public key.
 .SH ENVIRONMENT
 .TP
 .B OKCTL_LOG

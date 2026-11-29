@@ -5,8 +5,10 @@ follows the Python `onlykey-cli` (onlykey 1.3.1) for what it can do, but
 groups its commands by what they act on instead of copying the flat names.
 Commands move one at a time, each in its own commit with its tests.
 
-Done so far: `okctl backup restore` (from `okagent restore`) and
-`okctl key import` (from `okagent import`).
+Done so far: `okctl backup restore` (from `okagent restore`),
+`okctl key import` (from `okagent import`), `okctl status` (from
+`okagent status`), `okctl key list` (from `okagent slots`) and
+`okctl slot list`.
 
 ## The command map
 
@@ -19,12 +21,12 @@ Only the command line is missing. These can move in any order.
 
 | onlykey-cli | okctl | Library |
 | --- | --- | --- |
-| `settime`, `fwversion`, `version` | `okctl status` | `OnlyKey::open` (sets the time), `status`, `firmware_version` |
+| `settime`, `fwversion`, `version` | `okctl status` (done) | `OnlyKey::open` (sets the time), `status`, `firmware_version` |
 | `init` | `okctl pin set [--second-profile \| --self-destruct]` | `setup::set_pin`, which takes the PIN on the buttons |
-| `getlabels` | `okctl slot list` | `slot_labels` |
+| `getlabels` | `okctl slot list` (done) | `slot_labels` |
 | `setslot SLOT FIELD VALUE` | `okctl slot set SLOT --label/--url/--username/--password/--totp/--delay1..3/--after-username/...` | `set_slot_field`, `SlotField` |
 | `wipeslot SLOT` | `okctl slot wipe SLOT` | `wipe_slot` |
-| `getkeylabels` | `okctl key list` | `key_labels`, `stored_public_key` |
+| `getkeylabels` | `okctl key list` (done, from `okagent slots`) | `key_labels`, `stored_public_key` |
 | `setkey` (hex key), `loadkey` (key file) | `okctl key load SLOT --type TYPE [--usage ...] FILE` | `set_ecc_key`, `set_rsa_key`, `set_kem_key`, `set_hmac_key` |
 | `genkey` | `okctl key generate SLOT --type TYPE [--usage ...]` | `generate_ecc_key`, `generate_kem_key` |
 | `wipekey SLOT` | `okctl key wipe SLOT` | `wipe_key` |
@@ -77,17 +79,16 @@ Only the command line is missing. These can move in any order.
 
 ## Order
 
-1. `okctl status`, `slot list`, `key list`: read-only, so they are safe
-   to try on real hardware first.
+1. Done: `okctl status`, `slot list`, `key list`.
 2. `config set`, `key generate / load / wipe / label`, `slot set / wipe`.
 3. `pin set`, `backup passphrase`, `backup verify`.
 4. Phase 2, then Phase 3 only on request.
 
 ## Open questions
 
-- Should `okagent slots`, `status` and `devices` move to okctl as well, or
-  stay in okagent (where `slots` helps choose `--slot`)? They could live in
-  both for a release.
+- Decided: `okagent status` and `okagent slots` moved to okctl
+  (`okctl status`, `okctl key list`). `okagent devices` stays, since it
+  lists the FIDO keys `--fido-device` chooses between.
 - Should `okctl config set` take onlykey-cli's numbers (`wipemode 2`) or
   names (`wipe-mode full`)? Names are clearer; numbers match the docs at
   docs.crp.to.

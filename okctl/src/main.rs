@@ -4,9 +4,11 @@
 
 mod backup;
 mod key;
+mod slot;
 
 use anyhow::Result;
 use clap::{CommandFactory, Parser, Subcommand};
+use onlykey_agent::{DeviceStatus, OnlyKey, Timeouts};
 use std::io::Write;
 use std::process::ExitCode;
 use tracing_subscriber::EnvFilter;
@@ -25,12 +27,17 @@ pub struct Cli {
 
 #[derive(Debug, Subcommand)]
 pub enum Cmd {
+    /// Show the attached OnlyKey's lock state and firmware version.
+    Status,
     /// Backups the OnlyKey made.
     #[command(subcommand)]
     Backup(backup::BackupCmd),
     /// The keys in the OnlyKey's RSA and ECC slots.
     #[command(subcommand)]
     Key(key::KeyCmd),
+    /// The button slots, which type logins and one-time codes.
+    #[command(subcommand)]
+    Slot(slot::SlotCmd),
     /// Print a shell completion script for the given shell.
     Completions {
         /// Shell to generate a completion script for.
@@ -43,8 +50,10 @@ fn main() -> ExitCode {
     let cli = Cli::parse();
     init_logging(cli.verbose);
     let result = match cli.command {
+        Cmd::Status => status(),
         Cmd::Backup(cmd) => backup::run(cmd),
         Cmd::Key(cmd) => key::run(cmd),
+        Cmd::Slot(cmd) => slot::run(cmd),
         Cmd::Completions { shell } => completions(shell),
     };
     match result {
@@ -53,6 +62,27 @@ fn main() -> ExitCode {
             eprintln!("okctl: {e:#}");
             ExitCode::FAILURE
         }
+    }
+}
+
+fn status() -> Result<ExitCode> {
+    let device = OnlyKey::open_with_timeouts(Timeouts::default())?;
+    match device.status() {
+        DeviceStatus::Unlocked { version } => println!("OnlyKey unlocked, firmware {version}"),
+        DeviceStatus::Locked => println!("OnlyKey locked: enter your PIN on the device"),
+        DeviceStatus::Uninitialized => println!("OnlyKey has no PIN set"),
+    }
+    Ok(ExitCode::SUCCESS)
+}
+
+/// Print `lines` to stdout; a closed stdout (`okctl key list | head`) is not
+/// an error.
+fn print_lines(lines: &[String]) -> Result<ExitCode> {
+    let text: String = lines.iter().map(|line| format!("{line}\n")).collect();
+    match std::io::stdout().write_all(text.as_bytes()) {
+        Ok(()) => Ok(ExitCode::SUCCESS),
+        Err(e) if e.kind() == std::io::ErrorKind::BrokenPipe => Ok(ExitCode::SUCCESS),
+        Err(e) => Err(e.into()),
     }
 }
 
