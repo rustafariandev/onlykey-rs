@@ -16,7 +16,7 @@
 %endif
 
 Name:           okagent
-Version:        2.1.0
+Version:        3.0.0
 Release:        1%{?dist}
 Summary:        SSH agent backed by an OnlyKey hardware token
 License:        MIT
