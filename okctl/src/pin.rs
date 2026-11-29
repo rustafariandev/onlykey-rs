@@ -59,6 +59,14 @@ pub fn run(cmd: PinCmd) -> Result<ExitCode> {
 
 fn set(args: &SetArgs) -> Result<ExitCode> {
     let kind = args.kind();
+    if kind == PinKind::SelfDestruct {
+        // The PIN is typed on the buttons, so okctl cannot compare it, and
+        // the firmware does not refuse one equal to the primary PIN.
+        eprintln!(
+            "okctl: entering the self-destruct PIN wipes the OnlyKey; make it different from \
+             your primary PIN, which neither okctl nor the OnlyKey checks"
+        );
+    }
     let mut device = OnlyKey::open_with_timeouts(Timeouts::default())?;
     set_pin_on(&mut device, kind, &mut |prompt| match ask_terminal(
         &prompt_text(kind, prompt),
