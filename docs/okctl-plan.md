@@ -61,7 +61,7 @@ Also for Phase 2, found while moving `key load`:
 | --- | --- | --- |
 | `signpqc` | `okctl pqc sign SLOT --half ecc\|pqc --digest F` (done) | added `pqc::composite_sign`: Ed25519 or ML-DSA-65; requests match onlykey-cli (`tests/goldens_pqc.json`) |
 | `reset` | `okctl fido reset` | wipes every FIDO credential; ask twice |
-| `loadfirmware` | `okctl firmware update FILE` | bootloader protocol; a mistake can leave the token needing recovery. Last, and only if wanted |
+| `loadfirmware` | `okctl firmware update FILE` (done), `okctl firmware verify FILE` (done) | `firmware`: `Firmware::parse`, `OnlyKey::request_bootloader`, `wait_for_bootloader`, `Bootloader::load`, `update`; tested against onlykey 1.3.1's writes (`tests/goldens_firmware.json`), never on hardware or the simulator, which has no bootloader |
 
 ### Left out
 

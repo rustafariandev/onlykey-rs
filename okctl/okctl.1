@@ -141,6 +141,21 @@ okctl \- set up and manage an OnlyKey hardware token
 .RB [ \-\-raw ]
 .YS
 .SY okctl
+.RI [ options ]
+.B firmware update
+.RB [ \-\-sha256
+.IR digest ]
+.RB [ \-y ]
+.I file
+.YS
+.SY okctl
+.RI [ options ]
+.B firmware verify
+.RB [ \-\-sha256
+.IR digest ]
+.I file
+.YS
+.SY okctl
 .B completions
 .I shell
 .YS
@@ -767,6 +782,71 @@ A composite key goes in with
 .B key load \-\-type pqc\-pgp
 from its 160\-byte seed blob; the token cannot generate one, nor give its
 public keys, which come from the seeds.
+.TP
+.BI "firmware update " file
+Load signed firmware onto the token, as the OnlyKey app's Firmware tab does.
+.B This replaces the token's firmware, and a load that stops part way leaves
+.B the token unusable until a load completes.
+Keep the token plugged in and okctl running until it says it is done, and
+have a current backup of the token before you start.
+.I file
+is a firmware release's signed file, such as
+.BR Signed_OnlyKey_3_1_0_STD.txt :
+hex lines between
+.B "\-\-\-\-\-BEGIN SIGNED FIRMWARE\-\-\-\-\-"
+and
+.BR "\-\-\-\-\-END SIGNED FIRMWARE\-\-\-\-\-" .
+okctl checks it as
+.B firmware verify
+does before it touches the token, and refuses the file if anything is wrong;
+with
+.B \-\-sha256
+.I digest
+it also refuses a file whose SHA\-256 is not
+.IR digest ,
+the one published with the release (the OnlyKey app checks it the same way).
+Only the token's bootloader can check the firmware's signatures.
+.IP
+The token must be unlocked, in config mode (hold button 6 until it flashes
+red, then enter the PIN), and running production firmware; otherwise okctl
+or the token refuses, and the token is left as it was.
+A token with no PIN set is refused too.
+okctl prints the file's block count, the version its name gives and its
+SHA\-256, the version the token runs (and warns of a downgrade), warns, and
+loads only if you answer
+.BR y ,
+or without asking with
+.B \-y
+.RB ( \-\-yes ).
+The token then restarts into its bootloader, which enumerates as a different
+USB device (vendor 0000, product b001; on Linux the udev rule must cover it
+too), and okctl waits up to 30 seconds for it, then sends the blocks and shows
+its progress.
+When the bootloader has taken the last block, the token restarts into the new
+firmware: enter its PIN and check the version with
+.BR "okctl status" .
+.IP
+.B If the load stops part way
+(the bootloader refuses a block, stops answering, or the token is unplugged),
+the token stays in its bootloader, waiting for firmware: unplug it, plug it
+back in, and run the same
+.B firmware update
+again.
+okctl finds the bootloader and loads the file into it from the first block,
+without asking the token to restart.
+okctl loads only when exactly one OnlyKey, or one OnlyKey bootloader, is
+attached.
+.TP
+.BI "firmware verify " file
+Check a signed firmware file offline, without the token: that it is one
+signed firmware of whole hex blocks, how many blocks and bytes it holds, the
+version and edition its file name gives (the file itself carries none), and
+its SHA\-256, which should match the one published with the release; with
+.B \-\-sha256
+.IR digest ,
+okctl exits with an error unless it does.
+The blocks' signatures are checked only by the token's bootloader, when it
+loads them.
 .TP
 .BI "completions " shell
 Print a completion script for

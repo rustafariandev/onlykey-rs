@@ -77,6 +77,8 @@ pub enum DeviceError {
     Setup(#[from] crate::setup::SetupError),
     #[error(transparent)]
     Backup(#[from] crate::backup::BackupError),
+    #[error(transparent)]
+    FirmwareUpdate(#[from] crate::firmware::FirmwareError),
 }
 
 /// How long to wait at each stage. Defaults follow the Python agent; tests

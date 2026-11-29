@@ -12,6 +12,9 @@ use thiserror::Error;
 
 /// USB vendor/product pairs an OnlyKey may present.
 pub const USB_IDS: [(u16, u16); 2] = [(0x1D50, 0x60FC), (0x16C0, 0x0486)];
+/// USB vendor/product pair of the OnlyKey's bootloader, which takes
+/// firmware updates; the OnlyKey app looks for it under these ids.
+pub const BOOTLOADER_USB_ID: (u16, u16) = (0x0000, 0xB001);
 /// Serial string of the original OnlyKey (the DUO reports a different one).
 pub const ORIGINAL_SERIAL: &str = "1000000000";
 /// Vendor HID usage page of the OnlyKey command interface.
@@ -181,6 +184,11 @@ pub fn list_devices() -> Result<Vec<DeviceEntry>, TransportError> {
     Ok(entries)
 }
 
+/// Whether an enumerated HID interface belongs to an OnlyKey bootloader.
+fn is_bootloader(info: &DeviceInfo) -> bool {
+    (info.vendor_id(), info.product_id()) == BOOTLOADER_USB_ID
+}
+
 /// Whether an enumerated HID interface is a FIDO authenticator to sign with:
 /// one whose path contains `wanted`, or else any but an OnlyKey.
 fn is_fido_candidate(
@@ -213,6 +221,30 @@ impl HidapiTransport {
     /// Enumerate and open the attached OnlyKey's command interface.
     pub fn open() -> Result<Self, TransportError> {
         Self::open_with("OnlyKey", is_command_interface, TransportError::NotFound)
+    }
+
+    /// Open the attached OnlyKey bootloader, or `None` if there is none.
+    /// The OnlyKey app takes its first interface, and so does this.
+    pub fn open_bootloader() -> Result<Option<Self>, TransportError> {
+        match Self::open_with(
+            "OnlyKey bootloader",
+            is_bootloader,
+            TransportError::NotFound,
+        ) {
+            Ok(transport) => Ok(Some(transport)),
+            Err(TransportError::NotFound) => Ok(None),
+            Err(e) => Err(e),
+        }
+    }
+
+    /// The paths of every attached OnlyKey bootloader interface. Nothing is
+    /// opened.
+    pub fn bootloader_paths() -> Result<Vec<String>, TransportError> {
+        let api = Self::refreshed_api()?;
+        Ok(Self::candidates(&api, is_bootloader)
+            .into_iter()
+            .map(|info| info.path().to_string_lossy().into_owned())
+            .collect())
     }
 
     /// Enumerate and open every attached FIDO security key's CTAPHID

@@ -59,6 +59,8 @@
 //!   them, and signing and decrypting with either half.
 //! - [`setup`]: setting the primary, self-destruct and second-profile PINs.
 //! - [`backup`]: restoring a backup the token made.
+//! - [`firmware`]: checking a signed firmware file and loading it through
+//!   the token's bootloader.
 //! - [`fido`]: the CTAPHID/CTAP2 client that signs with a FIDO authenticator
 //!   when an `sk-` key is served.
 //!
@@ -70,6 +72,7 @@ pub mod challenge;
 pub mod decrypt;
 pub mod device;
 pub mod fido;
+pub mod firmware;
 #[cfg(test)]
 mod goldens;
 pub mod identity;

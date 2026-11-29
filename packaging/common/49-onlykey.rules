@@ -22,6 +22,9 @@ ATTRS{idVendor}=="1d50", ATTRS{idProduct}=="60fc", ENV{MTP_NO_PROBE}="1"
 SUBSYSTEMS=="usb", ATTRS{idVendor}=="1d50", ATTRS{idProduct}=="60fc", TAG+="uaccess"
 KERNEL=="ttyACM*", ATTRS{idVendor}=="1d50", ATTRS{idProduct}=="60fc", TAG+="uaccess"
 #
+# OnlyKey bootloader, which takes firmware updates (okctl firmware update)
+SUBSYSTEMS=="usb", ATTRS{idVendor}=="0000", ATTRS{idProduct}=="b001", TAG+="uaccess"
+#
 # Without a local login session (a headless machine reached over ssh, or a
 # system without systemd-logind), uaccess grants nothing. Copy this file to
 # /etc/udev/rules.d/ and replace TAG+="uaccess" with OWNER:="yourusername",

@@ -58,6 +58,10 @@ pub enum Opcode {
     Decrypt = 0xF0,
     /// `OKRESTORE`: load a backup ([`crate::backup`]).
     Restore = 0xF1,
+    /// `OKFWUPDATE`: ask the running firmware to restart into its
+    /// bootloader, and carry firmware blocks to the bootloader
+    /// ([`crate::firmware`]).
+    FwUpdate = 0xF4,
 }
 
 #[derive(Debug, Error, PartialEq, Eq)]
