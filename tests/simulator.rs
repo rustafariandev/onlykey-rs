@@ -19,6 +19,8 @@
 //! codes on for all keys first, so wrong digits would fail the test.
 
 use ed25519_dalek::{Signature, SigningKey, Verifier, VerifyingKey};
+use ml_kem::kem::Encapsulate;
+use ml_kem::{EncodedSizeUser, KemCore, MlKem768};
 use onlykey_agent::decrypt::{EcdhCurve, EcdhKey, KemKind};
 use onlykey_agent::manage::{EccKeyType, KeyUsage, Setting, UserInput};
 use onlykey_agent::setup::{PinKind, PinPrompt};
@@ -28,6 +30,7 @@ use onlykey_agent::{
     Challenge, ChallengeSink, Curve, Derivation, DeviceError, DeviceStatus, EccSlot, Identity,
     KeySpec, OnlyKey, RawPublicKey, RsaSlot, Timeouts,
 };
+use sha3::{Digest, Sha3_256};
 use std::fs::File;
 use std::io::Write;
 use std::path::{Path, PathBuf};
@@ -283,7 +286,7 @@ fn simulator_end_to_end() {
     sim.restart();
     sim.unlock();
     sim.enter_config_mode();
-    let xwing_key = {
+    let kem_keys = {
         let mut ok = sim.open();
         assert!(matches!(ok.status(), DeviceStatus::Unlocked { .. }));
         for setting in [
@@ -298,8 +301,12 @@ fn simulator_end_to_end() {
             .unwrap();
         ok.set_rsa_key(RsaSlot::new(1).unwrap(), KeyUsage::DECRYPT, &rsa_key().1)
             .unwrap();
-        ok.generate_kem_key(ecc(3), KemKind::XWing).unwrap()
+        (
+            ok.generate_kem_key(ecc(3), KemKind::XWing).unwrap(),
+            ok.generate_kem_key(ecc(4), KemKind::MlKem768).unwrap(),
+        )
     };
+    let (xwing_key, mlkem_key) = kem_keys;
 
     sim.restart();
     sim.unlock();
@@ -359,27 +366,33 @@ fn simulator_end_to_end() {
         ok.kem_public_key(ecc(3), KemKind::XWing).unwrap(),
         xwing_key
     );
-    let ciphertext: Vec<u8> = (0..1120u32).map(|i| (i * 13) as u8).collect();
-    let first = ok
+    let (ciphertext, shared) = xwing_encapsulate(&xwing_key);
+    let secret = ok
         .kem_decapsulate(ecc(3), KemKind::XWing, &ciphertext, None, &sink)
         .unwrap();
-    let again = ok
-        .kem_decapsulate(ecc(3), KemKind::XWing, &ciphertext, None, &sink)
+    assert_eq!(&secret[..], &shared[..]);
+
+    step("stored ML-KEM-768 key");
+    assert_eq!(
+        ok.kem_public_key(ecc(4), KemKind::MlKem768).unwrap(),
+        mlkem_key
+    );
+    let (ciphertext, shared) = mlkem_encapsulate(&mlkem_key);
+    let secret = ok
+        .kem_decapsulate(ecc(4), KemKind::MlKem768, &ciphertext, None, &sink)
         .unwrap();
-    assert_eq!(first, again);
+    assert_eq!(&secret[..], &shared[..]);
 
     step("derived X-Wing key");
     let label = [0x42; 32];
     let public = ok.derived_xwing_public_key(&label).unwrap();
     assert_eq!(ok.derived_xwing_public_key(&label).unwrap(), public);
     assert_ne!(public, xwing_key);
-    let first = ok
+    let (ciphertext, shared) = xwing_encapsulate(&public);
+    let secret = ok
         .derived_xwing_decapsulate(&label, &ciphertext, None, &sink)
         .unwrap();
-    let again = ok
-        .derived_xwing_decapsulate(&label, &ciphertext, None, &sink)
-        .unwrap();
-    assert_eq!(first, again);
+    assert_eq!(&secret[..], &shared[..]);
 
     step("wrong challenge digits are refused");
     let wrong = PressSink {
@@ -396,4 +409,34 @@ fn simulator_end_to_end() {
         "simulator: all requests passed ({} challenges entered)",
         sink.shown.lock().unwrap().len()
     );
+}
+
+/// Encapsulate to an ML-KEM-768 public key: the ciphertext and the shared
+/// secret the token should find.
+fn mlkem_encapsulate(public: &[u8]) -> (Vec<u8>, [u8; 32]) {
+    let encoded = public.try_into().expect("an ML-KEM-768 public key");
+    let key = <MlKem768 as KemCore>::EncapsulationKey::from_bytes(encoded);
+    let (ciphertext, shared) = key.encapsulate(&mut rand_core::OsRng).unwrap();
+    (ciphertext.to_vec(), shared.into())
+}
+
+/// Encapsulate to an X-Wing public key (`pk_M || pk_X`), with the combiner
+/// of draft-connolly-cfrg-xwing-kem-09: SHA3-256(ss_M || ss_X || ct_X ||
+/// pk_X || label).
+fn xwing_encapsulate(public: &[u8]) -> (Vec<u8>, [u8; 32]) {
+    let (pk_m, pk_x) = public.split_at(1184);
+    let (mut ciphertext, ss_m) = mlkem_encapsulate(pk_m);
+    let pk_x = x25519_dalek::PublicKey::from(<[u8; 32]>::try_from(pk_x).unwrap());
+    let ephemeral = x25519_dalek::StaticSecret::random_from_rng(rand_core::OsRng);
+    let ct_x = x25519_dalek::PublicKey::from(&ephemeral);
+    let ss_x = ephemeral.diffie_hellman(&pk_x);
+    ciphertext.extend_from_slice(ct_x.as_bytes());
+    let shared = Sha3_256::new()
+        .chain_update(ss_m)
+        .chain_update(ss_x.as_bytes())
+        .chain_update(ct_x.as_bytes())
+        .chain_update(pk_x.as_bytes())
+        .chain_update(br"\.//^\")
+        .finalize();
+    (ciphertext, shared.into())
 }

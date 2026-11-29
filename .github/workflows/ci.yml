@@ -55,6 +55,9 @@ jobs:
       github.event_name == 'push' ||
       github.event.pull_request.head.repo.full_name != github.repository
     runs-on: ubuntu-latest
+    # A run takes about 3 minutes; a stuck simulator should not hold the
+    # runner for hours.
+    timeout-minutes: 20
     env:
       # Move this to a newer onlykey-simulator commit to test newer firmware.
       SIMULATOR_REF: 15ac0738b8912769fed6196797bd484131f8321d
