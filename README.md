@@ -548,6 +548,8 @@ the details.
 | --- | --- |
 | `okctl status` | Lock state of the attached token, and its firmware version once unlocked. |
 | `okctl slot list` | The labels of the twelve button slots, 1a to 6b. |
+| `okctl slot set SLOT [--label T] [--url T] [--username T] [--password\|--password-file F] [--totp\|--totp-file F] [...]` | Set a button slot's fields, several at once: what it types, delays, Tab/Return after each, second factor and typing speed. The password and TOTP secret are asked for on the terminal or read from a file, never taken as arguments. |
+| `okctl slot wipe SLOT` | Erase every field of a button slot; asks first, `-y` skips the question. |
 | `okctl key list [-f] [-p] [SLOT...]` | The labels of the token's RSA1-4 and ECC1-16 slots (or only the named ones, e.g. `RSA1 ECC3`). `-f` adds the key type (or `empty`) and SHA256 fingerprint, `-p` the key type and public key; with either, the token flashes red for each empty slot. |
 | `okctl config set NAME VALUE` | Change a device setting by name, e.g. `derived-input press`, `idle-timeout 30`, `led-brightness 5`, `web-crypt-policy derived-only`; `okctl config set --help` lists them all with their values. Most need config mode. `backup-key locked` and `wipe-mode full` cannot be undone, so okctl asks first (`-y` skips the question). |
 | `okctl key import --slot SLOT FILE` | Write an OpenSSH private key (ed25519 or nistp256 into ECC1-16, RSA-2048 or RSA-4096 into RSA1-4) into a slot, for signing, so the OnlyKey app is not needed for that. Put the token in config mode first (hold button 6, then enter the PIN). The slot is not checked, so any key already there is replaced: okctl warns and asks first, and `-y` writes without asking. `--label` sets the slot's label. |

@@ -8,8 +8,8 @@ Commands move one at a time, each in its own commit with its tests.
 Done so far: `okctl backup restore` (from `okagent restore`),
 `okctl key import` (from `okagent import`), `okctl status` (from
 `okagent status`), `okctl key list` (from `okagent slots`) and
-`okctl slot list`, `okctl config set` and `okctl key generate / load /
-wipe / label`.
+`okctl slot list`, `okctl config set` `okctl key generate / load /
+wipe / label` and `okctl slot set / wipe`.
 
 ## The command map
 
@@ -25,8 +25,8 @@ Only the command line is missing. These can move in any order.
 | `settime`, `fwversion`, `version` | `okctl status` (done) | `OnlyKey::open` (sets the time), `status`, `firmware_version` |
 | `init` | `okctl pin set [--second-profile \| --self-destruct]` | `setup::set_pin`, which takes the PIN on the buttons |
 | `getlabels` | `okctl slot list` (done) | `slot_labels` |
-| `setslot SLOT FIELD VALUE` | `okctl slot set SLOT --label/--url/--username/--password/--totp/--delay1..3/--after-username/...` | `set_slot_field`, `SlotField` |
-| `wipeslot SLOT` | `okctl slot wipe SLOT` | `wipe_slot` |
+| `setslot SLOT FIELD VALUE` | `okctl slot set SLOT --label/--url/--username/--password/--totp/--delay1..3/--after-username/...` (done) | `set_slot_field`, `SlotField` |
+| `wipeslot SLOT` | `okctl slot wipe SLOT` (done) | `wipe_slot` |
 | `getkeylabels` | `okctl key list` (done, from `okagent slots`) | `key_labels`, `stored_public_key` |
 | `setkey` (hex key) | `okctl key load SLOT --type TYPE [--sign ...] FILE` (done) | `set_ecc_key`, `set_rsa_key`, `set_kem_key`, `set_hmac_key` |
 | `genkey` | `okctl key generate SLOT --type TYPE [--sign ...]` (done; RSA keys, which `genkey` cannot make, are generated on the host and loaded) | `generate_ecc_key`, `generate_kem_key` |
@@ -89,7 +89,7 @@ Also for Phase 2, found while moving `key load`:
 ## Order
 
 1. Done: `okctl status`, `slot list`, `key list`.
-2. `config set` and `key generate / load / wipe / label` (done); next `slot set / wipe`.
+2. Done: `config set`, `key generate / load / wipe / label`, `slot set / wipe`.
 3. `pin set`, `backup passphrase`, `backup verify`.
 4. Phase 2, then Phase 3 only on request.
 

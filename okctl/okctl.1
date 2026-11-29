@@ -12,6 +12,18 @@ okctl \- set up and manage an OnlyKey hardware token
 .YS
 .SY okctl
 .RI [ options ]
+.B slot set
+.I slot
+.RI [ field\ options ]
+.YS
+.SY okctl
+.RI [ options ]
+.B slot wipe
+.I slot
+.RB [ \-y ]
+.YS
+.SY okctl
+.RI [ options ]
 .B key list
 .RB [ \-f ]
 .RB [ \-p ]
@@ -105,6 +117,73 @@ is a short press and
 a long one.
 The token must be unlocked.
 With the second profile active the token answers for that profile's slots.
+.TP
+.BI "slot set " slot
+Set fields of a button slot,
+.B 1a
+to
+.BR 6b ,
+leaving the others as they are; any number of these can be given at once:
+.RS
+.TP
+.BI \-\-label " text"
+The label, at most 16 bytes, as
+.B slot list
+shows it;
+.B \(dq\(dq
+clears it.
+.TP
+.BI \-\-url " url\fR, " \-\-username " name"
+What the slot types first, each at most 53 bytes.
+The token types Return after the URL.
+.TP
+.BR \-\-password ", " \-\-password\-file " \fIfile\fR"
+The password: asked for twice on the terminal, or read from
+.I file
+.RB ( \-
+for standard input) with one trailing newline dropped.
+It is never taken on the command line.
+.TP
+.BR \-\-totp ", " \-\-totp\-file " \fIfile\fR"
+A TOTP secret in base32, as sites show it, asked for on the terminal or read
+from
+.IR file ;
+the slot then types a TOTP code as its second factor.
+.TP
+.BI \-\-two\-factor " kind"
+The second factor:
+.BR totp ,
+.B yubico\-otp
+or
+.BR u2f .
+.TP
+.BI \-\-delay1 " seconds\fR, " \-\-delay2 " seconds\fR, " \-\-delay3 " seconds"
+The three delays, 0 to 9 seconds, as the OnlyKey app numbers them.
+.TP
+.BR \-\-tab\-before\-username ", " \-\-tab\-before\-otp " " on | off
+Whether to type Tab before the username or the second factor.
+.TP
+.BR \-\-after\-username ", " \-\-after\-password ", " \-\-after\-otp " " nothing | tab | return
+What to type after the username, password or second factor.
+.TP
+.BI \-\-type\-speed " speed"
+How fast this slot types, 1 (slowest) to 10.
+.RE
+.IP
+Every value is checked before anything is sent.
+The fields are written one at a time; if the token refuses one, okctl says
+how many were already written.
+With
+.B config set sysadmin\-mode on
+the token takes slot fields only in config mode.
+.TP
+.BI "slot wipe " slot
+Erase every field of a button slot, its password and second factor
+included.
+okctl asks first;
+.B \-y
+.RB ( \-\-yes )
+skips the question.
 .TP
 .BI "key list \fR[\fB\-f\fR] [\fB\-p\fR] " [ slot \fR.\|.\|.]
 List the stored-key slots of the attached OnlyKey, one per line under a header

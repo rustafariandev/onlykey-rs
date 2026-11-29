@@ -1,6 +1,8 @@
 //! `okctl slot`: the twelve button slots (1a to 6a for a short press, 1b to
 //! 6b for a long one), which type logins and one-time codes.
 
+mod write;
+
 use anyhow::Result;
 use clap::Subcommand;
 use onlykey_agent::manage::{ButtonSlot, SlotLabel};
@@ -11,6 +13,11 @@ use std::process::ExitCode;
 pub enum SlotCmd {
     /// List the button slots and their labels, by button: 1a, 1b, 2a, ...
     List,
+    /// Set fields of a button slot: what it types when its button is
+    /// pressed. Fields not given are left as they are.
+    Set(write::SetArgs),
+    /// Erase every field of a button slot.
+    Wipe(write::WipeArgs),
 }
 
 pub fn run(cmd: SlotCmd) -> Result<ExitCode> {
@@ -19,6 +26,8 @@ pub fn run(cmd: SlotCmd) -> Result<ExitCode> {
             let mut device = OnlyKey::open_with_timeouts(Timeouts::default())?;
             crate::print_lines(&slot_lines(&mut device)?)
         }
+        SlotCmd::Set(args) => write::set(&args),
+        SlotCmd::Wipe(args) => write::wipe(&args),
     }
 }
 
