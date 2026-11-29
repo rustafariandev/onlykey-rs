@@ -21,8 +21,9 @@
 //!
 //! The KEM keys, the derived X-Wing key and the larger ciphertexts need
 //! firmware v3.1.0; [`DeviceError::FirmwareTooOld`] says so on older
-//! firmware. Not covered: the token's web-derived keys, and the composite
-//! post-quantum OpenPGP keys an RSA slot can hold.
+//! firmware. Not covered here: the token's web-derived keys, and the
+//! composite post-quantum OpenPGP keys an RSA slot can hold, which are in
+//! [`crate::pqc`].
 //!
 //! [`KeyUsage::DECRYPT`]: crate::manage::KeyUsage::DECRYPT
 //!
@@ -609,6 +610,12 @@ impl<T: HidTransport> OnlyKey<T> {
     }
 }
 
+/// The 32-byte label of a derived X-Wing key named `name`, as the age
+/// plugin (`age-plugin-onlykey`) makes it: SHA-256 of the UTF-8 name.
+pub fn derived_xwing_label(name: &str) -> [u8; 32] {
+    Sha256::digest(name.as_bytes()).into()
+}
+
 /// The digits for a derived X-Wing decryption of `request` (label, then
 /// ciphertext). The token hashes the request itself before it raises the
 /// confirmation, and the confirmation hashes that hash, so the digits come
@@ -1138,7 +1145,7 @@ mod tests {
         let label: [u8; 32] = goldens::bytes(&inputs["label_tag_hex"]).try_into().unwrap();
         // The age plugin's label is SHA-256 of its UTF-8 name.
         let name = inputs["label"].as_str().unwrap();
-        assert_eq!(label, <[u8; 32]>::from(Sha256::digest(name.as_bytes())));
+        assert_eq!(label, derived_xwing_label(name));
 
         let recorded = &g["decrypt_frames"]["derived_xwing_public_key"];
         let mut steps = goldens::writes(&recorded["writes"]);

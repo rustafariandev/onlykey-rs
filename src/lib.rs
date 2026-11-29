@@ -55,6 +55,8 @@
 //!   settings, and writing, generating and wiping stored keys.
 //! - [`decrypt`]: RSA decryption, ECDH, and ML-KEM and X-Wing
 //!   decapsulation, each confirmed on the token like a signature.
+//! - [`pqc`]: composite post-quantum OpenPGP keys in an RSA slot: loading
+//!   them, and signing and decrypting with either half.
 //! - [`setup`]: setting the primary, self-destruct and second-profile PINs.
 //! - [`backup`]: restoring a backup the token made.
 //! - [`fido`]: the CTAPHID/CTAP2 client that signs with a FIDO authenticator
@@ -73,6 +75,7 @@ mod goldens;
 pub mod identity;
 pub mod keys;
 pub mod manage;
+pub mod pqc;
 pub mod protocol;
 pub mod setup;
 pub mod transport;

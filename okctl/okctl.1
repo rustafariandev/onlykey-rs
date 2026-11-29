@@ -105,6 +105,42 @@ okctl \- set up and manage an OnlyKey hardware token
 .I file
 .YS
 .SY okctl
+.RI [ options ]
+.B kem public\-key
+.RI ( slot
+.B \-\-type
+.IR type " | "
+.B \-\-derived
+.IR label )
+.RB [ \-o
+.IR file ]
+.RB [ \-\-raw ]
+.YS
+.SY okctl
+.RI [ options ]
+.B kem decapsulate
+.RI ( slot " | "
+.B \-\-derived
+.IR label )
+.B \-\-ciphertext
+.I file
+.RB [ \-o
+.IR file ]
+.RB [ \-\-raw ]
+.YS
+.SY okctl
+.RI [ options ]
+.B pqc sign
+.I slot
+.B \-\-half
+.BR ecc | pqc
+.B \-\-digest
+.I file
+.RB [ \-o
+.IR file ]
+.RB [ \-\-raw ]
+.YS
+.SY okctl
 .B completions
 .I shell
 .YS
@@ -540,7 +576,9 @@ keys,
 to
 .B RSA4
 for
-.BR rsa ,
+.B rsa
+and
+.BR pqc\-pgp ,
 and
 .B HMAC1
 or
@@ -552,8 +590,20 @@ for
 .B \-
 for standard input) holds the key in hex, whitespace ignored: 32 bytes for an
 ECC key (an Ed25519 seed or a scalar) and for the seed of an ML-KEM or X-Wing
-key, the primes p || q for RSA (256 bytes for RSA-2048, 512 for RSA-4096), and
-up to 32 bytes for HMAC.
+key, the primes p || q for RSA (256 bytes for RSA-2048, 512 for RSA-4096),
+up to 32 bytes for HMAC, and for
+.B pqc\-pgp
+(a composite post\-quantum OpenPGP key, firmware 3.1.0 or later) the
+160\-byte seed blob onlykey\-cli's
+.B setkey PQC\fIn\fP p
+takes: the Ed25519 key, the ML\-DSA\-65 seed, the X25519 key and the
+ML\-KEM\-768 seed
+.IR "d || z" ,
+32, 32, 32 and 64 bytes.
+A composite key always signs and decrypts, so it takes no usage flags; see
+.B pqc sign
+and
+.BR "kem decapsulate" .
 The key is never taken on the command line, where other users could see it.
 ECC and RSA keys need one or more of
 .B \-\-sign
@@ -618,6 +668,105 @@ On a new token, set the primary PIN first, then the self-destruct and
 second-profile PINs in the same session, before replugging it.
 If the two entries differ or are not 7 to 10 digits, the token keeps the old
 PIN, and okctl says what went wrong.
+.TP
+.BI "kem public\-key " slot " \-\-type " type
+Write the public key of the ML\-KEM\-768 or X\-Wing key in ECC
+.IR slot ,
+as
+.B key generate
+made it or
+.B key load
+wrote it:
+.I type
+is
+.B ml\-kem\-768
+(1184 bytes) or
+.B x\-wing
+(1216 bytes, the ML\-KEM\-768 key followed by the X25519 key), and okctl
+refuses a slot that holds the other kind.
+With
+.B \-\-derived
+.I label
+instead of a slot, it is the public key of the X\-Wing key the token derives
+from
+.IR label ,
+named as age\-plugin\-onlykey names its keys (the token is given the
+SHA\-256 of the text).
+No confirmation is needed.
+.IP
+These commands, and
+.BR "pqc sign" ,
+write a line of hex to standard output, or to
+.B \-o
+.RB ( \-\-out )
+.IR file ,
+which is created readable by its owner only;
+.B \-\-raw
+writes the bytes themselves, and is refused on a terminal.
+Their input files hold hex (whitespace is ignored) or raw bytes, and
+.B \-
+reads standard input.
+They need firmware 3.1.0 or later.
+.TP
+.BI "kem decapsulate " slot " \-\-ciphertext " file
+Decapsulate the ciphertext in
+.I file
+and write the 32\-byte shared secret, as above.
+With ECC
+.IR slot ,
+the ciphertext's length says which kind of key it is for: 1088 bytes for
+ML\-KEM\-768, 1120 for X\-Wing.
+With
+.B RSA1
+to
+.BR RSA4 ,
+the slot holds a composite PQC OpenPGP key
+.RB ( "key load \-\-type pqc\-pgp" ),
+and the input picks its half, as onlykey\-cli's
+.B decryptpqc
+does: a 32\-byte X25519 ephemeral key gives the X25519 shared secret, a
+1088\-byte ML\-KEM\-768 ciphertext the ML\-KEM one.
+Recovering an OpenPGP session key from them (the key combiner and AES key
+unwrap of draft\-ietf\-openpgp\-pqc) is left to the caller.
+With
+.B \-\-derived
+.IR label ,
+the derived X\-Wing key of
+.B kem public\-key
+decapsulates; the token may ask for only a button press then, as
+.B config set web\-derive\-input
+says.
+.IP
+The token asks for confirmation: okctl shows the three digits to enter on
+its buttons on the terminal, as
+.BR okagent (1)
+does for a signature.
+.TP
+.BI "pqc sign " slot " \-\-half ecc" \fR|\fBpqc " \-\-digest " file
+Sign the digest in
+.I file
+with one half of the composite PQC OpenPGP key in
+.I slot
+.RB ( RSA1
+to
+.BR RSA4 ,
+which onlykey\-cli calls
+.B PQC1
+to
+.BR PQC4 ),
+after the same confirmation:
+.B ecc
+gives a 64\-byte Ed25519 signature,
+.B pqc
+a 3309\-byte ML\-DSA\-65 one (with an empty context).
+The token signs the digest as it is.
+A composite OpenPGP signature is both, which the caller puts together, as
+with onlykey\-cli's
+.BR signpqc .
+A composite key goes in with
+.B key load \-\-type pqc\-pgp
+from its 160\-byte seed blob; the token cannot generate one, nor give its
+public keys, which come from the seeds.
 .TP
 .BI "completions " shell
 Print a completion script for

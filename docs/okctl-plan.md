@@ -42,7 +42,7 @@ Only the command line is missing. These can move in any order.
 | `capabilities` | `okctl status --capabilities` | blocked on firmware: no firmware source we have answers the OKGETLABELS `c` report (it returns the slot labels). An implementation matching the Python client's layout is on branch `worktree-agent-aeb8f71bde94d217d` (b88ace0), ready if a firmware with the report appears |
 | `webcryptpolicy 0-2` | `okctl config set web-crypt-policy` (done) | added `Setting::WebCryptPolicy` |
 | `backupkeymode 0` (unlock) | `okctl config set backup-key unlocked` (done) | added `Setting::PermitBackupKeyChanges` |
-| `decryptpqc`, `loadpqc` | `okctl kem decapsulate / load` | the library has these; okctl needs file formats for keys and ciphertexts |
+| `decryptpqc`, `loadpqc` | `okctl kem decapsulate RSAn --ciphertext F` (done), `okctl key load RSAn --type pqc-pgp F` (done, from the 160-byte seed blob in hex as `setkey PQCn p` takes it; `loadpqc`'s armored OpenPGP key needs a Node.js bridge in onlykey-cli and is left out) | added `pqc::set_composite_key` and `composite_decrypt`; also `okctl kem public-key` and `kem decapsulate` for the stored and derived ML-KEM and X-Wing keys (done) |
 | `wink`, `ping`, `rng` | `okctl fido wink / ping`, `okctl rng` | CTAPHID WINK and PING, and the OnlyKey RNG request |
 | `credential` (list, delete) | `okctl fido credential list / delete` | `credman::enumerate` exists; deleting does not |
 | `set-pin`, `change-pin` | `okctl fido pin set / change` | CTAP2 clientPin setPIN and changePIN (`pin.rs` already does key agreement) |
@@ -59,7 +59,7 @@ Also for Phase 2, found while moving `key load`:
 
 | onlykey-cli | okctl | Notes |
 | --- | --- | --- |
-| `signpqc` | `okctl kem sign` / `okctl pqc sign` | ML-DSA signing; not in the library |
+| `signpqc` | `okctl pqc sign SLOT --half ecc\|pqc --digest F` (done) | added `pqc::composite_sign`: Ed25519 or ML-DSA-65; requests match onlykey-cli (`tests/goldens_pqc.json`) |
 | `reset` | `okctl fido reset` | wipes every FIDO credential; ask twice |
 | `loadfirmware` | `okctl firmware update FILE` | bootloader protocol; a mistake can leave the token needing recovery. Last, and only if wanted |
 

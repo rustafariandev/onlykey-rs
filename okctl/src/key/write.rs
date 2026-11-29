@@ -6,6 +6,7 @@ use anyhow::{Context, Result, anyhow, bail};
 use clap::{Args, ValueEnum};
 use onlykey_agent::decrypt::KemKind;
 use onlykey_agent::manage::{EccKeyType, KeySlot, KeyUsage, MAX_HMAC_KEY_LEN};
+use onlykey_agent::pqc::COMPOSITE_KEY_LEN;
 use onlykey_agent::ssh_key::PrivateKey;
 use onlykey_agent::ssh_key::private::{KeypairData, RsaKeypair};
 use onlykey_agent::{HidTransport, OnlyKey, RsaSlot, Slot, Timeouts};
@@ -33,6 +34,10 @@ pub enum KeyType {
     Rsa,
     /// HMAC-SHA1 challenge-response. HMAC1 or HMAC2; `load` only.
     Hmac,
+    /// A composite post-quantum OpenPGP key (ML-KEM-768 + X25519 and
+    /// ML-DSA-65 + Ed25519), as its 160-byte seed blob. RSA slot; `load`
+    /// only; firmware 3.1.0 or later.
+    PqcPgp,
 }
 
 impl KeyType {
@@ -107,15 +112,15 @@ impl UsageArgs {
                 }
                 Ok(self.usage())
             }
-            KeyType::MlKem768 | KeyType::XWing | KeyType::Hmac => {
+            KeyType::MlKem768 | KeyType::XWing | KeyType::Hmac | KeyType::PqcPgp => {
                 if self.any() {
                     bail!(
                         "{} keys take no --sign, --decrypt or --backup: {}",
                         kind.name(),
-                        if kind == KeyType::Hmac {
-                            "they answer HMAC challenges"
-                        } else {
-                            "they only decrypt"
+                        match kind {
+                            KeyType::Hmac => "they answer HMAC challenges",
+                            KeyType::PqcPgp => "they always sign and decrypt",
+                            _ => "they only decrypt",
                         }
                     );
                 }
@@ -168,8 +173,9 @@ pub struct LoadArgs {
     /// File holding the private key as hex (whitespace ignored), or `-` for
     /// standard input: 32 bytes for an ECC key (an Ed25519 seed or a scalar)
     /// or the seed of an ML-KEM or X-Wing key, the primes p || q for RSA
-    /// (256 bytes for RSA-2048, 512 for RSA-4096), and up to 32 bytes for
-    /// HMAC. An OpenSSH key file goes in with `okctl key import` instead.
+    /// (256 bytes for RSA-2048, 512 for RSA-4096), up to 32 bytes for
+    /// HMAC, and the 160-byte seed blob of a composite PQC key (what
+    /// onlykey-cli's `setkey PQCn p` takes). An OpenSSH key file goes in with `okctl key import` instead.
     #[arg(value_name = "FILE")]
     pub file: PathBuf,
 
@@ -203,6 +209,12 @@ pub struct LabelArgs {
 pub fn generate(args: &GenerateArgs) -> Result<ExitCode> {
     if args.kind == KeyType::Hmac {
         bail!("the OnlyKey cannot generate HMAC keys; make one elsewhere and `okctl key load` it");
+    }
+    if args.kind == KeyType::PqcPgp {
+        bail!(
+            "the OnlyKey cannot generate composite PQC keys; make one elsewhere and `okctl key \
+             load` its seed blob"
+        );
     }
     if args.bits.is_some() && args.kind != KeyType::Rsa {
         bail!("--bits is for RSA keys only");
@@ -382,12 +394,12 @@ fn check_load(slot: KeySlot, kind: KeyType, secret: &[u8]) -> Result<()> {
                 | KeyType::Secp256k1
                 | KeyType::MlKem768
                 | KeyType::XWing
-        ) | (KeySlot::Rsa(_), KeyType::Rsa)
+        ) | (KeySlot::Rsa(_), KeyType::Rsa | KeyType::PqcPgp)
             | (KeySlot::Hmac(_), KeyType::Hmac)
     );
     if !fits {
         let wants = match kind {
-            KeyType::Rsa => "RSA1 to RSA4",
+            KeyType::Rsa | KeyType::PqcPgp => "RSA1 to RSA4",
             KeyType::Hmac => "HMAC1 or HMAC2",
             _ => "ECC1 to ECC16",
         };
@@ -400,6 +412,7 @@ fn check_load(slot: KeySlot, kind: KeyType, secret: &[u8]) -> Result<()> {
     let ok = match kind {
         KeyType::Rsa => len == 256 || len == 512,
         KeyType::Hmac => (1..=MAX_HMAC_KEY_LEN).contains(&len),
+        KeyType::PqcPgp => len == COMPOSITE_KEY_LEN,
         _ => len == 32,
     };
     if !ok {
@@ -407,6 +420,10 @@ fn check_load(slot: KeySlot, kind: KeyType, secret: &[u8]) -> Result<()> {
             KeyType::Rsa => "256 bytes (RSA-2048) or 512 (RSA-4096), the primes p || q".to_owned(),
             KeyType::Hmac => format!("1 to {MAX_HMAC_KEY_LEN} bytes"),
             KeyType::MlKem768 | KeyType::XWing => "a 32-byte seed".to_owned(),
+            KeyType::PqcPgp => format!(
+                "the {COMPOSITE_KEY_LEN}-byte seed blob: Ed25519 key, ML-DSA-65 seed, X25519 \
+                 key and ML-KEM-768 seed"
+            ),
             _ => "32 bytes".to_owned(),
         };
         bail!("the {} key is {len} bytes; it must be {wants}", kind.name());
@@ -429,6 +446,12 @@ fn load_into<T: HidTransport>(
                 (_, Some(ecc_type)) => device.set_ecc_key(ecc, ecc_type, usage, seed)?,
                 _ => bail!("{slot} cannot hold {} keys", kind.name()),
             }
+        }
+        KeySlot::Rsa(rsa) if kind == KeyType::PqcPgp => {
+            let blob = secret
+                .try_into()
+                .context("a composite PQC key is 160 bytes")?;
+            device.set_composite_key(rsa, blob)?
         }
         KeySlot::Rsa(rsa) => device.set_rsa_key(rsa, usage, secret)?,
         KeySlot::Hmac(hmac) => device.set_hmac_key(hmac, secret)?,
@@ -641,6 +664,12 @@ mod tests {
                 .contains("only decrypt")
         );
         assert!(sign.for_kind(KeyType::Hmac).is_err());
+        assert!(
+            sign.for_kind(KeyType::PqcPgp)
+                .unwrap_err()
+                .to_string()
+                .contains("always sign and decrypt")
+        );
         let backup = UsageArgs {
             backup: true,
             ..UsageArgs::default()
@@ -668,6 +697,9 @@ mod tests {
         assert!(err("ECC1", KeyType::Nistp256, 31).contains("must be 32 bytes"));
         assert!(err("RSA1", KeyType::Rsa, 300).contains("p || q"));
         assert!(err("HMAC2", KeyType::Hmac, 33).contains("1 to 32 bytes"));
+        assert!(check_load(slot("RSA4"), KeyType::PqcPgp, &[1; 160]).is_ok());
+        assert!(err("ECC1", KeyType::PqcPgp, 160).contains("RSA1 to RSA4"));
+        assert!(err("RSA1", KeyType::PqcPgp, 256).contains("160-byte seed blob"));
     }
 
     #[test]
@@ -681,6 +713,11 @@ mod tests {
         ];
         for chunk in p_and_q.chunks(57) {
             steps.push(setpriv(1, 2 | 0x40, chunk));
+        }
+        steps.push(Step::Reply(text("Successfully set RSA Key")));
+        let blob: Vec<u8> = (0..160).collect();
+        for chunk in blob.chunks(57) {
+            steps.push(setpriv(2, 0x67, chunk));
         }
         steps.push(Step::Reply(text("Successfully set RSA Key")));
         steps.extend([
@@ -716,6 +753,14 @@ mod tests {
             .unwrap(),
             "Successfully set RSA Key"
         );
+        load_into(
+            &mut ok,
+            slot("RSA2"),
+            KeyType::PqcPgp,
+            KeyUsage::NONE,
+            &blob,
+        )
+        .unwrap();
         load_into(
             &mut ok,
             slot("HMAC1"),

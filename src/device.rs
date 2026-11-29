@@ -72,6 +72,8 @@ pub enum DeviceError {
     #[error(transparent)]
     Decrypt(#[from] crate::decrypt::DecryptError),
     #[error(transparent)]
+    Pqc(#[from] crate::pqc::PqcError),
+    #[error(transparent)]
     Setup(#[from] crate::setup::SetupError),
     #[error(transparent)]
     Backup(#[from] crate::backup::BackupError),

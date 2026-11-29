@@ -6,6 +6,7 @@ mod backup;
 mod config;
 mod key;
 mod pin;
+mod pqc;
 mod slot;
 
 use anyhow::Result;
@@ -40,6 +41,12 @@ pub enum Cmd {
     /// The keys in the OnlyKey's RSA and ECC slots.
     #[command(subcommand)]
     Key(key::KeyCmd),
+    /// ML-KEM-768 and X-Wing keys: public keys and decapsulation.
+    #[command(subcommand)]
+    Kem(pqc::KemCmd),
+    /// Composite post-quantum OpenPGP keys: signing with either half.
+    #[command(subcommand)]
+    Pqc(pqc::PqcCmd),
     /// The button slots, which type logins and one-time codes.
     #[command(subcommand)]
     Slot(slot::SlotCmd),
@@ -62,6 +69,8 @@ fn main() -> ExitCode {
         Cmd::Backup(cmd) => backup::run(cmd),
         Cmd::Config(cmd) => config::run(cmd),
         Cmd::Key(cmd) => key::run(cmd),
+        Cmd::Kem(cmd) => pqc::run_kem(cmd),
+        Cmd::Pqc(cmd) => pqc::run_pqc(cmd),
         Cmd::Slot(cmd) => slot::run(cmd),
         Cmd::Pin(cmd) => pin::run(cmd),
         Cmd::Completions { shell } => completions(shell),
