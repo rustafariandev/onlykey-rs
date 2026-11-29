@@ -31,12 +31,6 @@ okagent \- SSH agent backed by an OnlyKey hardware token
 .YS
 .SY okagent
 .RI [ options ]
-.B restore
-.RB [ \-y ]
-.I file
-.YS
-.SY okagent
-.RI [ options ]
 .B load-resident
 .RB [ \-\-socket
 .IR path ]
@@ -519,38 +513,6 @@ The old key cannot be recovered once replaced, and okagent keeps no copy of
 the new one, so keep
 .I file
 (or another backup) if you will need the key again.
-.TP
-.BI "restore " file
-Restore a backup onto the token, as the OnlyKey app's Restore tab does.
-.I file
-holds the backup as the token typed it (hold button 1 for 5 seconds with the
-cursor in a text editor): the lines from
-.B "\-\-\-\-\-BEGIN ONLYKEY BACKUP\-\-\-\-\-"
-to
-.BR "\-\-\-\-\-END ONLYKEY BACKUP\-\-\-\-\-" ;
-text around them is ignored.
-okagent checks the hash the token puts at the end of the backup and refuses a
-backup that does not match it; a backup from older firmware carries no hash,
-and okagent warns that it cannot check it.
-.IP
-The token decrypts the backup itself, so it must hold the backup passphrase
-(which is set when the token is set up) or the backup key the backup was made
-with.
-Like
-.BR import ,
-a restore needs config mode (hold button 6 until it flashes red, then enter
-the PIN), and outside it the token refuses and okagent says so.
-The restore writes everything the backup holds (keys, slot fields, settings)
-over what the token has, and leaves the rest; okagent warns and restores only
-if you answer
-.BR y ,
-or without asking with
-.B \-y
-.RB ( \-\-yes ).
-When the token has applied the backup it restarts: remove and reinsert it and
-enter the PIN.
-If it reports errors for some items, okagent lists them and exits with an
-error, since part of the backup was not restored.
 .TP
 .BI pubkey " " [ identity \fR.\|.\|.]
 Print the public key of each identity, one per line, in
@@ -1516,7 +1478,8 @@ The agent covers SSH only; GPG and age keys are out of scope.
 .BR ssh\-add (1),
 .BR ssh\-agent (1),
 .BR ssh\-copy\-id (1),
-.BR notify\-send (1)
+.BR notify\-send (1),
+.BR okctl (1)
 .PP
 .UR https://github.com/rustafariandev/onlykey\-rs
 Project repository

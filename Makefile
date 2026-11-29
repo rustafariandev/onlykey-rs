@@ -16,7 +16,7 @@ help:
 	@echo "make release VERSION=x.y.z  bump version, tag and push"
 
 build:
-	cargo build --release --locked -p okagent
+	cargo build --release --locked -p okagent -p okctl
 
 test:
 	cargo test --workspace

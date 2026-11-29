@@ -1,0 +1,96 @@
+.TH OKCTL 1 "2026-11-29" "okctl 3.0.0" "User Commands"
+.SH NAME
+okctl \- set up and manage an OnlyKey hardware token
+.SH SYNOPSIS
+.SY okctl
+.RI [ options ]
+.B backup restore
+.RB [ \-y ]
+.I file
+.YS
+.SH DESCRIPTION
+.B okctl
+sets up and manages an OnlyKey from the command line, in the spirit of the
+Python
+.BR onlykey\-cli ,
+with its commands grouped by what they act on.
+SSH keys and the SSH agent are
+.BR okagent (1)'s.
+.SH COMMANDS
+.TP
+.BI "backup restore " file
+Restore a backup onto the token, as the OnlyKey app's Restore tab does.
+.I file
+holds the backup as the token typed it (hold button 1 for 5 seconds with the
+cursor in a text editor): the lines from
+.B "\-\-\-\-\-BEGIN ONLYKEY BACKUP\-\-\-\-\-"
+to
+.BR "\-\-\-\-\-END ONLYKEY BACKUP\-\-\-\-\-" ;
+text around them is ignored.
+okctl checks the hash the token puts at the end of the backup and refuses a
+backup that does not match it; a backup from older firmware carries no hash,
+and okctl warns that it cannot check it.
+.IP
+The token decrypts the backup itself, so it must hold the backup passphrase
+(which is set when the token is set up) or the backup key the backup was made
+with.
+Like
+.B okagent import
+.RB ( okagent (1)),
+a restore needs config mode (hold button 6 until it flashes red, then enter
+the PIN), and outside it the token refuses and okctl says so.
+The restore writes everything the backup holds (keys, slot fields, settings)
+over what the token has, and leaves the rest; okctl warns and restores only
+if you answer
+.BR y ,
+or without asking with
+.B \-y
+.RB ( \-\-yes ).
+When the token has applied the backup it restarts: remove and reinsert it and
+enter the PIN.
+If it reports errors for some items, okctl lists them and exits with an
+error, since part of the backup was not restored.
+.SH OPTIONS
+.TP
+.BR \-y ", " \-\-yes
+Go ahead without asking for confirmation.
+.TP
+.BR \-v ", " \-\-verbose
+More log output on standard error; repeat for more.
+.TP
+.BR \-h ", " \-\-help
+Print help.
+.TP
+.BR \-V ", " \-\-version
+Print the version.
+.SH ENVIRONMENT
+.TP
+.B OKCTL_LOG
+Log filter, overriding
+.BR \-v ,
+in
+.B tracing\-subscriber
+EnvFilter form, e.g.
+.BR onlykey_agent=trace ,
+which logs every report sent to and from the token.
+.SH EXIT STATUS
+0 on success, 1 on any error, 2 for a usage error.
+.SH EXAMPLES
+Restore a backup onto a token set up with the same backup passphrase, in
+config mode (hold button 6 until it flashes red, then enter the PIN):
+.PP
+.RS
+.EX
+okctl backup restore onlykey\-backup.txt
+.EE
+.RE
+.SH SEE ALSO
+.BR okagent (1)
+.PP
+.UR https://github.com/rustafariandev/onlykey\-rs
+Project repository
+.UE
+.br
+.UR https://docs.crp.to/
+OnlyKey documentation
+.UE

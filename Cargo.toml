@@ -1,5 +1,5 @@
 [workspace]
-members = ["okagent"]
+members = ["okagent", "okctl"]
 
 [workspace.package]
 version = "3.0.0"

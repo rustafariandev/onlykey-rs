@@ -7,12 +7,11 @@ use clap::{Args, CommandFactory, Parser, Subcommand};
 use nix::unistd::{ForkResult, fork, setsid};
 use okagent::agent::{self, Agent, Opener, SkOpener};
 use okagent::agent::{client, sk};
-use onlykey_agent::backup::{Backup, BackupError, BackupKey};
 use onlykey_agent::challenge::{
     AskpassConfirm, AskpassPin, ChainPin, ChallengeSink, CommandNotifier, MultiSink, PinPrompt,
     PinRequest, TtyPin, TtyPrompt, ask_terminal,
 };
-use onlykey_agent::device::{DeviceError, OnlyKey, Timeouts};
+use onlykey_agent::device::{OnlyKey, Timeouts};
 use onlykey_agent::fido::credman;
 use onlykey_agent::fido::ctaphid::CtapHid;
 use onlykey_agent::fido::pin;
@@ -139,10 +138,6 @@ pub enum Cmd {
     /// the OnlyKey's RSA or ECC slots, for signing. Put the token in config
     /// mode first. Any key already in the slot is replaced.
     Import(ImportArgs),
-    /// Restore a backup the OnlyKey typed out onto the OnlyKey. Put the token
-    /// in config mode first. It must hold the backup passphrase (set when it
-    /// was set up) or backup key the backup was made with.
-    Restore(RestoreArgs),
     /// Print public keys in authorized_keys format.
     Pubkey(PubkeyArgs),
     /// Add the SSH keys stored on FIDO security keys (resident keys) to the
@@ -441,19 +436,6 @@ pub struct ImportArgs {
 }
 
 #[derive(Debug, Args)]
-pub struct RestoreArgs {
-    /// Backup file, as the OnlyKey typed it: the lines from
-    /// -----BEGIN ONLYKEY BACKUP----- to -----END ONLYKEY BACKUP-----. Other
-    /// text around them is ignored.
-    #[arg(value_name = "FILE")]
-    pub file: PathBuf,
-
-    /// Restore without asking for confirmation.
-    #[arg(short, long)]
-    pub yes: bool,
-}
-
-#[derive(Debug, Args)]
 pub struct CompletionsArgs {
     /// Shell to generate a completion script for.
     #[arg(value_enum)]
@@ -675,7 +657,6 @@ pub fn main(cli: Cli) -> Result<ExitCode> {
         Cmd::Devices(args) => devices(&args),
         Cmd::Slots(args) => slots(&ctx, &args, cli.verbose > 0),
         Cmd::Import(args) => import(&ctx, &args),
-        Cmd::Restore(args) => restore(&ctx, &args),
         Cmd::Pubkey(args) => pubkey(&ctx, &args.identities),
         Cmd::LoadResident(args) => load_resident(&ctx, &args),
         Cmd::Serve(args) => serve(&ctx, args),
@@ -738,7 +719,6 @@ impl Cmd {
             | Cmd::Devices(_)
             | Cmd::Slots(_)
             | Cmd::Import(_)
-            | Cmd::Restore(_)
             | Cmd::Completions(_) => (KeyArgs::default(), AgentArgs::default()),
         }
     }
@@ -1229,83 +1209,6 @@ fn import_key<T: HidTransport>(
         message.push_str(&format!(", labelled {label:?}"));
     }
     Ok(message)
-}
-
-fn restore(ctx: &Context_, args: &RestoreArgs) -> Result<ExitCode> {
-    let shown = args.file.display();
-    let text = Zeroizing::new(
-        std::fs::read_to_string(&args.file).with_context(|| format!("cannot read {shown}"))?,
-    );
-    let backup = Backup::parse(&text).with_context(|| format!("cannot restore {shown}"))?;
-    eprintln!(
-        "okagent: {shown}: a backup of {} bytes, encrypted to {}",
-        backup.as_bytes().len(),
-        describe_backup_key(backup.key())
-    );
-    if !backup.is_verified() {
-        eprintln!(
-            "okagent: warning: the backup carries no hash (older firmware makes none), so \
-             okagent cannot check that it is whole"
-        );
-    }
-    confirm_restore(args.yes)?;
-    let mut device = OnlyKey::open_with_timeouts(ctx.timeouts)?;
-    let show_progress = std::io::stderr().is_terminal();
-    let outcome = device.restore_backup(&backup, &mut |sent, total| {
-        if show_progress {
-            eprint!("\rokagent: sent {}% of the backup", sent * 100 / total);
-            if sent == total {
-                eprintln!("; the OnlyKey is restoring it");
-            }
-        }
-    });
-    let outcome = outcome.map_err(|e| {
-        let hint = if matches!(e, DeviceError::Backup(BackupError::Partial { .. })) {
-            "; the OnlyKey restarts: remove and reinsert it"
-        } else {
-            ""
-        };
-        anyhow!(e).context(format!("cannot restore {shown}{hint}"))
-    })?;
-    println!(
-        "Restored {shown}: the OnlyKey wrote {} items",
-        outcome.applied.len()
-    );
-    eprintln!(
-        "okagent: the OnlyKey restarts to finish: remove and reinsert it, then enter your PIN"
-    );
-    Ok(ExitCode::SUCCESS)
-}
-
-/// Warn what a restore replaces, and have the user agree on the terminal
-/// unless `yes`.
-fn confirm_restore(yes: bool) -> Result<()> {
-    eprintln!(
-        "okagent: warning: restoring writes everything the backup holds (keys, slots, \
-         settings) over what the OnlyKey has now; what the backup does not hold is left. \
-         The OnlyKey must be in config mode, and hold the backup passphrase or key it was set \
-         up with."
-    );
-    if yes {
-        return Ok(());
-    }
-    let Some(answer) = ask_terminal("Restore the backup onto the OnlyKey? [y/N]", false) else {
-        bail!("no terminal to confirm the restore; pass --yes to restore without asking");
-    };
-    if !matches!(answer.trim(), "y" | "Y" | "yes" | "Yes" | "YES") {
-        bail!("left the OnlyKey as it was");
-    }
-    Ok(())
-}
-
-fn describe_backup_key(key: BackupKey) -> String {
-    match key {
-        BackupKey::Rsa { bits } => format!("an RSA-{bits} backup key"),
-        BackupKey::Ecc { key_type: 1 } => "a backup passphrase (or an X25519 backup key)".into(),
-        BackupKey::Ecc { key_type: 2 } => "a NIST P-256 backup key".into(),
-        BackupKey::Ecc { key_type: 3 } => "a secp256k1 backup key".into(),
-        BackupKey::Ecc { key_type } => format!("an ECC backup key of type {key_type}"),
-    }
 }
 
 fn pubkey(ctx: &Context_, args: &IdentityArgs) -> Result<ExitCode> {
@@ -2997,97 +2900,6 @@ mod tests {
                 "RSA3   empty".to_owned()
             ]
         );
-    }
-
-    mod restore {
-        use super::*;
-        use onlykey_agent::protocol::{Opcode, Report, encode_report};
-        use onlykey_agent::transport::fake::{ScriptedTransport, Step};
-
-        fn text(s: &str) -> Report {
-            let mut r = [0u8; 64];
-            r[..s.len()].copy_from_slice(s.as_bytes());
-            r
-        }
-
-        fn device(steps: Vec<Step>) -> OnlyKey<ScriptedTransport> {
-            let timeouts = Timeouts {
-                connect: Duration::from_millis(10),
-                connect_retry: Duration::from_millis(1),
-                poll: Duration::from_millis(1),
-                status: Duration::from_millis(50),
-                pubkey: Duration::from_millis(50),
-                sign: Duration::from_millis(50),
-                gap: Duration::from_millis(20),
-            };
-            let status = DeviceStatus::Unlocked {
-                version: "v3.1.0-prodc".into(),
-            };
-            OnlyKey::from_parts(ScriptedTransport::new(steps), status, timeouts)
-        }
-
-        /// A 30-byte backup made with a passphrase: one report.
-        fn backup() -> Backup {
-            let mut data: Vec<u8> = (0..30).collect();
-            data[29] = 101;
-            Backup::from_bytes(data).unwrap()
-        }
-
-        #[test]
-        fn a_backup_is_sent_and_its_items_counted() {
-            let backup = backup();
-            let mut ok = device(vec![
-                Step::ExpectWrite(
-                    encode_report(Opcode::Restore, Some(30), None, backup.as_bytes()).unwrap(),
-                ),
-                Step::Reply(text("Successfully set Label")),
-                Step::Reply(text("Successfully set ECC Key")),
-                Step::Reply(text("Successfully loaded backup")),
-                Step::Reply(text("Remove and Reinsert OnlyKey to complete restore")),
-            ]);
-            let mut progress = Vec::new();
-            let outcome = ok
-                .restore_backup(&backup, &mut |sent, total| progress.push((sent, total)))
-                .unwrap();
-            ok.into_transport().assert_done();
-            assert_eq!(outcome.applied.len(), 2);
-            assert_eq!(progress, [(30, 30)]);
-        }
-
-        #[test]
-        fn a_token_outside_config_mode_is_reported() {
-            let backup = backup();
-            let mut ok = device(vec![
-                Step::ExpectWrite(
-                    encode_report(Opcode::Restore, Some(30), None, backup.as_bytes()).unwrap(),
-                ),
-                Step::Reply(text("Error not in config mode")),
-            ]);
-            let err = ok.restore_backup(&backup, &mut |_, _| {}).unwrap_err();
-            assert!(err.to_string().contains("config mode"), "{err}");
-        }
-
-        #[test]
-        fn backup_keys_are_described_and_arguments_parsed() {
-            assert_eq!(
-                describe_backup_key(BackupKey::Rsa { bits: 4096 }),
-                "an RSA-4096 backup key"
-            );
-            assert_eq!(
-                describe_backup_key(backup().key()),
-                "a backup passphrase (or an X25519 backup key)"
-            );
-            let cli = Cli::try_parse_from(["okagent", "restore", "-y", "backup.txt"]).unwrap();
-            let Cmd::Restore(args) = cli.command else {
-                panic!("expected restore");
-            };
-            assert_eq!(args.file, PathBuf::from("backup.txt"));
-            assert!(args.yes);
-            assert!(
-                Cli::try_parse_from(["okagent", "restore", "--passphrase", "backup.txt"]).is_err()
-            );
-            assert!(Cli::try_parse_from(["okagent", "restore"]).is_err());
-        }
     }
 
     mod import {

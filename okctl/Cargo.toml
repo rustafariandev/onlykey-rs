@@ -1,0 +1,25 @@
+[package]
+name = "okctl"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+description = "Set up and manage an OnlyKey hardware token from the command line"
+readme = "../README.md"
+
+[[bin]]
+name = "okctl"
+path = "src/main.rs"
+
+[dependencies]
+onlykey-agent = { path = "..", version = "3.0.0" }
+clap = { version = "4.5", features = ["derive", "env"] }
+tracing-subscriber = { version = "0.3", features = ["env-filter"] }
+anyhow = "1"
+zeroize = "1"
+
+[dev-dependencies]
+onlykey-agent = { path = "..", version = "3.0.0", features = ["test-util"] }
+
+[lints]
+workspace = true
