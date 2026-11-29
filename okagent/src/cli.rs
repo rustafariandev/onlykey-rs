@@ -11,7 +11,7 @@ use onlykey_agent::challenge::{
     AskpassConfirm, AskpassPin, ChainPin, ChallengeSink, CommandNotifier, MultiSink, PinPrompt,
     PinRequest, TtyPin, TtyPrompt, ask_terminal,
 };
-use onlykey_agent::device::{DeviceError, OnlyKey, Timeouts};
+use onlykey_agent::device::{OnlyKey, Timeouts};
 use onlykey_agent::fido::credman;
 use onlykey_agent::fido::ctaphid::CtapHid;
 use onlykey_agent::fido::pin;
@@ -31,7 +31,7 @@ use std::path::{Path, PathBuf};
 use std::process::{Command, ExitCode};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
-use std::time::{Duration, Instant};
+use std::time::Duration;
 use tracing_subscriber::EnvFilter;
 use zeroize::Zeroizing;
 
@@ -135,9 +135,8 @@ pub enum Cmd {
     /// List the OnlyKey's RSA and ECC slots: key type, fingerprint and label.
     Slots(SlotsArgs),
     /// Write an OpenSSH private key (ed25519, nistp256 or RSA) into one of
-    /// the OnlyKey's RSA or ECC slots, for signing. Start it with the token
-    /// unlocked as usual: okagent checks the slot, then asks you to put the
-    /// token in config mode for the write.
+    /// the OnlyKey's RSA or ECC slots, for signing. Put the token in config
+    /// mode first. Any key already in the slot is replaced.
     Import(ImportArgs),
     /// Print public keys in authorized_keys format.
     Pubkey(PubkeyArgs),
@@ -416,10 +415,8 @@ pub struct SlotsArgs {
 #[derive(Debug, Args)]
 pub struct ImportArgs {
     /// Slot to write the key into: ECC1 to ECC16 for an ed25519 or nistp256
-    /// key, RSA1 to RSA4 for an RSA key. A different key already there is
-    /// replaced only once you agree, or with --yes. A token already in
-    /// config mode cannot say what the slot holds, so then the write is
-    /// asked about whatever the slot holds.
+    /// key, RSA1 to RSA4 for an RSA key. Any key already there is replaced;
+    /// the slot is not checked first.
     #[arg(long, value_name = "SLOT")]
     pub slot: Slot,
 
@@ -428,9 +425,7 @@ pub struct ImportArgs {
     #[arg(value_name = "FILE")]
     pub file: PathBuf,
 
-    /// Replace a different key already in the slot, or write without
-    /// checking the slot when the token is already in config mode, without
-    /// asking.
+    /// Write without asking for confirmation.
     #[arg(short, long)]
     pub yes: bool,
 
@@ -1030,150 +1025,37 @@ fn import(ctx: &Context_, args: &ImportArgs) -> Result<ExitCode> {
     }
     let key = read_private_key(&args.file)?;
     let secret = slot_secret(&key, args.slot)?;
+    confirm_overwrite(args.slot, args.yes)?;
     let mut device = OnlyKey::open_with_timeouts(ctx.timeouts)?;
+    let message = import_key(&mut device, args.slot, &key, &secret, args.label.as_deref())?;
+    println!("{message}");
     eprintln!(
-        "okagent: checking what {} holds; the OnlyKey flashes red if it is empty",
+        "okagent: the OnlyKey signs with the key once it leaves config mode: hold button 3 \
+         (or replug it) and enter your PIN; `okagent slots -f {}` then shows the key",
         args.slot
     );
-    let mut ui = TerminalImport {
-        slot: args.slot,
-        yes: args.yes,
-    };
-    let outcome = import_key(
-        &mut device,
-        args.slot,
-        &key,
-        &secret,
-        args.label.as_deref(),
-        &mut ui,
-        &ConfigWait::default(),
-    )?;
-    println!("{}", outcome.message);
-    if outcome.written {
-        eprintln!(
-            "okagent: the OnlyKey signs with the key once it leaves config mode: hold button 3 \
-             (or replug it) and enter your PIN; `okagent slots -f {}` then shows the key",
-            args.slot
-        );
-    }
     Ok(ExitCode::SUCCESS)
 }
 
-/// The questions `import` asks, and what it tells the user meanwhile.
-trait ImportUi {
-    /// Whether to replace `existing`, a different key the slot holds.
-    fn replace(&mut self, existing: &str) -> Result<bool>;
-    /// Whether to write although the token, already in config mode, cannot
-    /// say what the slot holds.
-    fn write_unchecked(&mut self) -> Result<bool>;
-    /// Tell the user to put the token in config mode now.
-    fn enter_config_mode(&mut self);
-}
-
-/// [`ImportUi`] on the terminal, with `--yes` answering yes.
-struct TerminalImport {
-    slot: Slot,
-    yes: bool,
-}
-
-impl TerminalImport {
-    fn ask(&self, question: &str, refusal: &str) -> Result<bool> {
-        if self.yes {
-            return Ok(true);
-        }
-        let Some(answer) = ask_terminal(question, false) else {
-            bail!("{refusal}; pass --yes to go ahead without asking");
-        };
-        Ok(matches!(answer.trim(), "y" | "Y" | "yes" | "Yes" | "YES"))
+/// Warn that writing into `slot` replaces whatever key it holds, and have
+/// the user agree on the terminal unless `yes`. The slot is not checked:
+/// in config mode, where keys are written, the token does not say what a
+/// slot holds.
+fn confirm_overwrite(slot: Slot, yes: bool) -> Result<()> {
+    eprintln!(
+        "okagent: warning: this writes the key into {slot} and replaces any key already there, \
+         which cannot be recovered. The OnlyKey must be in config mode."
+    );
+    if yes {
+        return Ok(());
     }
-}
-
-impl ImportUi for TerminalImport {
-    fn replace(&mut self, existing: &str) -> Result<bool> {
-        let slot = self.slot;
-        self.ask(
-            &format!("{slot} already holds a key ({existing}). Replace it? [y/N]"),
-            &format!("{slot} already holds a key ({existing})"),
-        )
+    let Some(answer) = ask_terminal(&format!("Write the key into {slot}? [y/N]"), false) else {
+        bail!("no terminal to confirm writing into {slot}; pass --yes to write without asking");
+    };
+    if !matches!(answer.trim(), "y" | "Y" | "yes" | "Yes" | "YES") {
+        bail!("left {slot} as it was");
     }
-
-    fn write_unchecked(&mut self) -> Result<bool> {
-        let slot = self.slot;
-        self.ask(
-            &format!(
-                "The OnlyKey is in config mode, where it cannot say what {slot} holds; \
-                 a key there would be replaced. (Run import outside config mode to have it \
-                 checked first.) Write anyway? [y/N]"
-            ),
-            &format!("the OnlyKey is in config mode, where it cannot say what {slot} holds"),
-        )
-    }
-
-    fn enter_config_mode(&mut self) {
-        eprintln!(
-            "okagent: now put the OnlyKey in config mode: hold button 6 until it flashes red \
-             (about 5 seconds), then enter your PIN. Waiting up to {} seconds...",
-            ConfigWait::default().limit.as_secs()
-        );
-    }
-}
-
-/// How `import` waits for the user to put the token in config mode.
-struct ConfigWait {
-    /// Time between status checks.
-    poll: Duration,
-    /// Give up after this long.
-    limit: Duration,
-    /// Pause after the unlock before writing. For 200 ms after the PIN is
-    /// entered the firmware answers the requests queued while it was locked,
-    /// then wipes its USB input, so a request sent in that window is lost.
-    settle: Duration,
-    /// The time sent with each status check.
-    epoch: fn() -> u32,
-}
-
-impl Default for ConfigWait {
-    fn default() -> Self {
-        ConfigWait {
-            poll: Duration::from_millis(500),
-            limit: Duration::from_secs(120),
-            settle: Duration::from_secs(1),
-            epoch: || {
-                std::time::SystemTime::now()
-                    .duration_since(std::time::UNIX_EPOCH)
-                    .map(|d| d.as_secs() as u32)
-                    .unwrap_or(0)
-            },
-        }
-    }
-}
-
-/// Wait for the token to lock and then unlock again, which is what entering
-/// config mode looks like from the host: the firmware reports config mode
-/// as plain "unlocked".
-fn wait_for_config_mode<T: HidTransport>(device: &mut OnlyKey<T>, wait: &ConfigWait) -> Result<()> {
-    let deadline = Instant::now() + wait.limit;
-    let mut locked = false;
-    loop {
-        match device.refresh_status_at((wait.epoch)()) {
-            Ok(DeviceStatus::Locked) => locked = true,
-            Ok(DeviceStatus::Unlocked { .. }) if locked => {
-                std::thread::sleep(wait.settle);
-                device.discard_replies();
-                return Ok(());
-            }
-            Ok(DeviceStatus::Uninitialized) => bail!("the OnlyKey has no PIN set"),
-            Ok(DeviceStatus::Unlocked { .. }) | Err(DeviceError::NoResponse(_)) => {}
-            Err(e) => return Err(e.into()),
-        }
-        if Instant::now() >= deadline {
-            bail!(
-                "the OnlyKey did not enter config mode within {} seconds; nothing was written",
-                wait.limit.as_secs()
-            );
-        }
-        std::thread::sleep(wait.poll);
-    }
+    Ok(())
 }
 
 /// Refuse a label the OnlyKey would not store, before anything is written.
@@ -1297,78 +1179,16 @@ fn slot_secret(key: &PrivateKey, slot: Slot) -> Result<SlotSecret> {
     }
 }
 
-/// What [`import_key`] did, to show the user.
-#[derive(Debug)]
-struct ImportOutcome {
-    message: String,
-    /// Whether the key was written, leaving the token in config mode.
-    written: bool,
-}
-
-/// Write `secret`, the private half of `key`, into `slot`.
-///
-/// The firmware writes keys only in config mode, and in config mode it does
-/// not answer a request for a slot's public key at all. So the slot is
-/// checked first, with the token unlocked as usual: the same key already
-/// there is left as it is, and a different one is replaced only when `ui`
-/// agrees. Then `ui` asks the user to enter config mode, and the key is
-/// written once the token has locked and unlocked again. A token that does
-/// not answer the check is taken to be in config mode already, and the write
-/// goes ahead only when `ui` agrees to it unchecked. With `label`, the
-/// slot's label is set too.
+/// Write `secret`, the private half of `key`, into `slot`, replacing what
+/// is there, and with `label` set the slot's label too. The token must be in
+/// config mode. Returns the message to show.
 fn import_key<T: HidTransport>(
     device: &mut OnlyKey<T>,
     slot: Slot,
     key: &PrivateKey,
     secret: &SlotSecret,
     label: Option<&str>,
-    ui: &mut dyn ImportUi,
-    wait: &ConfigWait,
-) -> Result<ImportOutcome> {
-    let wanted = key.public_key().key_data();
-    let fingerprint = key.public_key().fingerprint(HashAlg::Sha256);
-    let holds_key = |stored: &StoredPublicKey| -> Result<bool> {
-        Ok(stored_key_kind(stored)?
-            .1
-            .is_some_and(|public| public.key_data() == wanted))
-    };
-    let checked = match device.stored_public_key(slot) {
-        Ok(stored) => Some(stored),
-        Err(DeviceError::NoResponse(_)) => None,
-        Err(e) => return Err(e.into()),
-    };
-    match checked {
-        Some(Some(stored)) if holds_key(&stored)? => {
-            let mut message = format!("{slot} already holds {} key {fingerprint}", key.algorithm());
-            if let Some(label) = label {
-                device.set_key_label(slot, label)?;
-                message.push_str(&format!(", labelled {label:?}"));
-            }
-            return Ok(ImportOutcome {
-                message,
-                written: false,
-            });
-        }
-        Some(existing) => {
-            if let Some(stored) = existing {
-                let (kind, public) = stored_key_kind(&stored)?;
-                let existing = match public {
-                    Some(public) => format!("{kind} {}", public.fingerprint(HashAlg::Sha256)),
-                    None => kind,
-                };
-                if !ui.replace(&existing)? {
-                    bail!("left {slot} as it was");
-                }
-            }
-            ui.enter_config_mode();
-            wait_for_config_mode(device, wait)?;
-        }
-        None => {
-            if !ui.write_unchecked()? {
-                bail!("left {slot} as it was");
-            }
-        }
-    }
+) -> Result<String> {
     match (slot, secret) {
         (Slot::Ecc(ecc), SlotSecret::Ecc(kind, seed)) => {
             device.set_ecc_key(ecc, *kind, KeyUsage::SIGN, seed)?
@@ -1378,15 +1198,13 @@ fn import_key<T: HidTransport>(
         }
         _ => bail!("{slot} cannot hold this key"),
     };
+    let fingerprint = key.public_key().fingerprint(HashAlg::Sha256);
     let mut message = format!("Imported {} key {fingerprint} into {slot}", key.algorithm());
     if let Some(label) = label {
         device.set_key_label(slot, label)?;
         message.push_str(&format!(", labelled {label:?}"));
     }
-    Ok(ImportOutcome {
-        message,
-        written: true,
-    })
+    Ok(message)
 }
 
 fn pubkey(ctx: &Context_, args: &IdentityArgs) -> Result<ExitCode> {
@@ -3082,7 +2900,7 @@ mod tests {
 
     mod import {
         use super::*;
-        use onlykey_agent::protocol::{Opcode, Report, encode_report, getpubkey_report};
+        use onlykey_agent::protocol::{Opcode, Report, encode_report};
         use onlykey_agent::ssh_key::{Algorithm, EcdsaCurve};
         use onlykey_agent::transport::fake::{ScriptedTransport, Step};
         use rand_core::OsRng;
@@ -3111,13 +2929,6 @@ mod tests {
 
         fn ed25519() -> PrivateKey {
             PrivateKey::random(&mut OsRng, Algorithm::Ed25519).unwrap()
-        }
-
-        /// The getpubkey reply for an ed25519 key: the key, then zeros.
-        fn ed25519_reply(key: &PrivateKey) -> Report {
-            let mut r = [0u8; 64];
-            r[..32].copy_from_slice(&key.public_key().key_data().ed25519().unwrap().0);
-            r
         }
 
         fn ecc3() -> Slot {
@@ -3186,196 +2997,48 @@ mod tests {
             assert_eq!(primes[128..], pad(&pair.private.q)[..]);
         }
 
-        /// Scripted answers, recording what was asked.
-        #[derive(Default)]
-        struct Answers {
-            replace: Option<bool>,
-            unchecked: Option<bool>,
-            asked: Vec<String>,
-        }
-
-        impl ImportUi for Answers {
-            fn replace(&mut self, existing: &str) -> Result<bool> {
-                self.asked.push(format!("replace {existing}"));
-                Ok(self.replace.expect("unexpected replace question"))
-            }
-
-            fn write_unchecked(&mut self) -> Result<bool> {
-                self.asked.push("unchecked".into());
-                Ok(self.unchecked.expect("unexpected unchecked question"))
-            }
-
-            fn enter_config_mode(&mut self) {
-                self.asked.push("config mode".into());
-            }
-        }
-
-        fn wait() -> ConfigWait {
-            ConfigWait {
-                poll: Duration::from_millis(1),
-                limit: Duration::from_millis(200),
-                settle: Duration::ZERO,
-                epoch: || 7,
-            }
-        }
-
-        fn status(s: &str) -> [Step; 2] {
-            [
-                Step::ExpectWrite(onlykey_agent::protocol::settime_report(7)),
-                Step::Reply(text(s)),
-            ]
-        }
-
-        fn write_steps(seed: &[u8]) -> Vec<Step> {
-            vec![
-                Step::ExpectWrite(
-                    encode_report(Opcode::SetPriv, Some(103), Some(0x41), seed).unwrap(),
-                ),
-                Step::Reply(text("Successfully set ECC Key")),
-            ]
-        }
-
         #[test]
-        fn an_empty_slot_is_written_in_config_mode_and_labelled() {
+        fn a_key_is_written_and_labelled() {
             let key = ed25519();
             let secret = slot_secret(&key, ecc3()).unwrap();
             let SlotSecret::Ecc(_, seed) = &secret else {
                 unreachable!()
             };
-            let mut steps = vec![
-                Step::ExpectWrite(getpubkey_report(103, 0, &[0; 32])),
-                Step::Reply(text("Error no ECC Private Key set in this slot")),
-            ];
-            // Still unlocked, then locked, then unlocked in config mode.
-            steps.extend(status("UNLOCKEDv3.1.0-prodc"));
-            steps.extend(status("INITIALIZED"));
-            steps.extend(status("UNLOCKEDv3.1.0-prodc"));
-            let mut write = write_steps(&seed[..]);
-            // A status request queued while the token was locked is answered
-            // once it unlocks, ahead of the write's reply.
-            write.insert(1, Step::Reply(text("UNLOCKEDv3.1.0-prodc")));
-            steps.extend(write);
-            steps.push(Step::ExpectWrite(
-                encode_report(Opcode::SetSlot, Some(31), Some(1), b"deploy").unwrap(),
-            ));
-            steps.push(Step::Reply(text("Successfully set Label")));
-            let mut ok = device(steps);
-            let mut ui = Answers::default();
-            let outcome = import_key(
-                &mut ok,
-                ecc3(),
-                &key,
-                &secret,
-                Some("deploy"),
-                &mut ui,
-                &wait(),
-            )
-            .unwrap();
+            let mut ok = device(vec![
+                Step::ExpectWrite(
+                    encode_report(Opcode::SetPriv, Some(103), Some(0x41), &seed[..]).unwrap(),
+                ),
+                Step::Reply(text("Successfully set ECC Key")),
+                Step::ExpectWrite(
+                    encode_report(Opcode::SetSlot, Some(31), Some(1), b"deploy").unwrap(),
+                ),
+                Step::Reply(text("Successfully set Label")),
+            ]);
+            let message = import_key(&mut ok, ecc3(), &key, &secret, Some("deploy")).unwrap();
             ok.into_transport().assert_done();
-            assert_eq!(ui.asked, ["config mode"]);
-            assert!(outcome.written);
             let fingerprint = key.public_key().fingerprint(HashAlg::Sha256);
             assert_eq!(
-                outcome.message,
+                message,
                 format!("Imported ssh-ed25519 key {fingerprint} into ECC3, labelled \"deploy\"")
             );
         }
 
         #[test]
-        fn the_same_key_is_not_written_again() {
-            let key = ed25519();
-            let secret = slot_secret(&key, ecc3()).unwrap();
-            let mut ok = device(vec![
-                Step::ExpectWrite(getpubkey_report(103, 0, &[0; 32])),
-                Step::Reply(ed25519_reply(&key)),
-            ]);
-            let mut ui = Answers::default();
-            let outcome =
-                import_key(&mut ok, ecc3(), &key, &secret, None, &mut ui, &wait()).unwrap();
-            ok.into_transport().assert_done();
-            assert!(ui.asked.is_empty());
-            assert!(!outcome.written);
-            assert!(
-                outcome.message.starts_with("ECC3 already holds"),
-                "{}",
-                outcome.message
-            );
-        }
-
-        #[test]
-        fn a_different_key_is_kept_unless_replacing_is_agreed() {
-            let key = ed25519();
-            let other = ed25519();
-            let secret = slot_secret(&key, ecc3()).unwrap();
-            let mut ok = device(vec![
-                Step::ExpectWrite(getpubkey_report(103, 0, &[0; 32])),
-                Step::Reply(ed25519_reply(&other)),
-            ]);
-            let mut ui = Answers {
-                replace: Some(false),
-                ..Default::default()
-            };
-            let err =
-                import_key(&mut ok, ecc3(), &key, &secret, None, &mut ui, &wait()).unwrap_err();
-            ok.into_transport().assert_done();
-            assert_eq!(err.to_string(), "left ECC3 as it was");
-            let fingerprint = other.public_key().fingerprint(HashAlg::Sha256);
-            assert_eq!(ui.asked, [format!("replace ed25519 {fingerprint}")]);
-        }
-
-        /// Config mode answers no public key request, so a silent slot means
-        /// the token is in config mode already and the write is unchecked.
-        #[test]
-        fn a_token_already_in_config_mode_is_written_only_when_agreed() {
+        fn a_token_outside_config_mode_is_reported() {
             let key = ed25519();
             let secret = slot_secret(&key, ecc3()).unwrap();
             let SlotSecret::Ecc(_, seed) = &secret else {
                 unreachable!()
             };
-            let mut steps = vec![Step::ExpectWrite(getpubkey_report(103, 0, &[0; 32]))];
-            steps.extend(write_steps(&seed[..]));
-            let mut ok = device(steps);
-            let mut ui = Answers {
-                unchecked: Some(true),
-                ..Default::default()
-            };
-            let outcome =
-                import_key(&mut ok, ecc3(), &key, &secret, None, &mut ui, &wait()).unwrap();
+            let mut ok = device(vec![
+                Step::ExpectWrite(
+                    encode_report(Opcode::SetPriv, Some(103), Some(0x41), &seed[..]).unwrap(),
+                ),
+                Step::Reply(text("Error not in config mode")),
+            ]);
+            let err = import_key(&mut ok, ecc3(), &key, &secret, Some("deploy")).unwrap_err();
             ok.into_transport().assert_done();
-            assert_eq!(ui.asked, ["unchecked"]);
-            assert!(outcome.written);
-
-            let mut ok = device(vec![Step::ExpectWrite(getpubkey_report(103, 0, &[0; 32]))]);
-            let mut ui = Answers {
-                unchecked: Some(false),
-                ..Default::default()
-            };
-            let err =
-                import_key(&mut ok, ecc3(), &key, &secret, None, &mut ui, &wait()).unwrap_err();
-            ok.into_transport().assert_done();
-            assert_eq!(err.to_string(), "left ECC3 as it was");
-        }
-
-        #[test]
-        fn nothing_is_written_when_config_mode_never_comes() {
-            let key = ed25519();
-            let secret = slot_secret(&key, ecc3()).unwrap();
-            let mut steps = vec![
-                Step::ExpectWrite(getpubkey_report(103, 0, &[0; 32])),
-                Step::Reply(text("Error no ECC Private Key set in this slot")),
-            ];
-            // An unlock without a lock before it is not config mode.
-            for _ in 0..1000 {
-                steps.extend(status("UNLOCKEDv3.1.0-prodc"));
-            }
-            let mut ok = device(steps);
-            let mut ui = Answers::default();
-            let err =
-                import_key(&mut ok, ecc3(), &key, &secret, None, &mut ui, &wait()).unwrap_err();
-            assert!(
-                err.to_string().contains("did not enter config mode"),
-                "{err}"
-            );
+            assert!(err.to_string().contains("config mode"), "{err}");
         }
 
         #[test]

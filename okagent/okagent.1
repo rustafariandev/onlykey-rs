@@ -485,33 +485,23 @@ A passphrase-protected
 is decrypted with a passphrase asked for on the terminal.
 The key is written for signing only.
 .IP
-The token writes keys only in config mode, and in config mode it does not
-answer any request for a slot's key, so the import has two steps.
-Start it with the token unlocked as usual.
-okagent first asks the slot for its key, so the token flashes red if the slot
-is empty.
-A slot already holding the same key is left as it is.
-When the slot holds a different key, its type and fingerprint are shown and
-it is replaced only if you answer
+The token writes keys only in config mode, so put it in config mode first
+(hold button 6 until it flashes red, then enter the PIN).
+Outside config mode the token refuses the write and okagent says so.
+The slot is not checked first, because in config mode the token does not say
+what a slot holds: any key already there is replaced.
+okagent warns about this and writes only if you answer
 .BR y ;
 .B \-y
 .RB ( \-\-yes )
-replaces it without asking, and without a terminal to ask on okagent stops
-unless
+writes without asking, and without a terminal to ask on okagent stops unless
 .B \-y
 is given.
-okagent then asks you to put the token in config mode (hold button 6 until
-it flashes red, then enter the PIN) and writes the key once the token has
-locked and unlocked again; it gives up, writing nothing, after two minutes.
 The token signs with the new key only once it has left config mode (hold
 button 3, or replug it, and enter the PIN);
 .B slots \-f
 then shows the key.
 .IP
-If the token is already in config mode when the import starts, the slot
-cannot be checked: okagent asks before writing anyway, and
-.B \-y
-writes without asking.
 .B \-\-label
 also sets the slot's label (at most 16 bytes), as
 .B slots

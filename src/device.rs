@@ -159,20 +159,6 @@ impl<T: HidTransport> OnlyKey<T> {
         })
     }
 
-    /// Send `OKSETTIME` again and keep the lock state it reports, to follow
-    /// the user locking or unlocking the token (entering config mode does
-    /// both) without reopening it.
-    pub fn refresh_status(&mut self) -> Result<&DeviceStatus, DeviceError> {
-        self.refresh_status_at(epoch_now())
-    }
-
-    /// [`Self::refresh_status`] with the time to send given.
-    pub fn refresh_status_at(&mut self, epoch: u32) -> Result<&DeviceStatus, DeviceError> {
-        self.status = settime(&mut self.transport, &self.timeouts, epoch)?;
-        tracing::debug!(status = ?self.status, "status refreshed");
-        Ok(&self.status)
-    }
-
     pub fn status(&self) -> &DeviceStatus {
         &self.status
     }
@@ -472,13 +458,6 @@ impl<T: HidTransport> OnlyKey<T> {
         }
     }
 
-    /// Read and discard whatever replies are still on their way, until the
-    /// token has been quiet for [`Timeouts::gap`]: answers to requests sent
-    /// while it was locked arrive once it is unlocked.
-    pub fn discard_replies(&mut self) {
-        self.drain();
-    }
-
     /// Give the transport back, e.g. to close it.
     pub fn into_transport(self) -> T {
         self.transport
@@ -646,31 +625,6 @@ mod tests {
         ]);
         let ok = OnlyKey::handshake(t, fast(), 1_700_000_000).unwrap();
         assert_eq!(ok.firmware_version(), Some("v3.0.4-prodc"));
-        ok.into_transport().assert_done();
-    }
-
-    #[test]
-    fn refresh_status_follows_the_lock_state() {
-        let t = ScriptedTransport::new(vec![
-            Step::ExpectWrite(protocol::settime_report(1)),
-            Step::Reply(text("UNLOCKEDv3.1.0-prodc")),
-            Step::ExpectWrite(protocol::settime_report(2)),
-            Step::Reply(text("INITIALIZED")),
-            Step::ExpectWrite(protocol::settime_report(3)),
-            Step::Reply(text("UNLOCKEDv3.1.0-prodc")),
-        ]);
-        let mut ok = OnlyKey::handshake(t, fast(), 1).unwrap();
-        assert_eq!(ok.refresh_status_at(2).unwrap(), &DeviceStatus::Locked);
-        assert!(matches!(
-            ok.public_key(&derived(Curve::Ed25519)),
-            Err(DeviceError::Locked)
-        ));
-        assert_eq!(
-            ok.refresh_status_at(3).unwrap().clone(),
-            DeviceStatus::Unlocked {
-                version: "v3.1.0-prodc".into()
-            }
-        );
         ok.into_transport().assert_done();
     }
 
