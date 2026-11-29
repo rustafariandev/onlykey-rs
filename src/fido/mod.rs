@@ -1,8 +1,9 @@
 //! Driving a FIDO2 security key over its USB HID interface.
 //!
-//! This is a small, self-contained CTAP2 client: it only implements what is
-//! needed to sign an SSH challenge with a key that was enrolled earlier. It
-//! speaks the CTAPHID framing ([`ctaphid`]), the CTAP2
+//! This is a small, self-contained CTAP2 client: it implements what is
+//! needed to sign an SSH challenge with a key that was enrolled earlier,
+//! and the upkeep `okctl fido` does (ping, wink, PINs, deleting resident
+//! credentials, reset). It speaks the CTAPHID framing ([`ctaphid`]), the CTAP2
 //! `authenticatorGetAssertion` command ([`ctap`]) and, for keys enrolled with
 //! user verification required, `authenticatorClientPIN` ([`pin`]) directly
 //! over a [`HidTransport`](crate::transport::HidTransport). No C library is
@@ -47,6 +48,8 @@ pub enum FidoError {
     PinInvalid,
     #[error("a PIN must be 4 to 63 bytes long")]
     PinLength,
+    #[error("the security key refused the new PIN under its PIN policy (too short?)")]
+    PinPolicy,
     #[error("the security key's PIN is blocked after too many wrong tries; it must be reset")]
     PinBlocked,
     #[error("too many wrong PINs; unplug and replug the security key to try again")]
@@ -91,7 +94,8 @@ pub(crate) fn ctap_status(status: u8) -> Option<FidoError> {
         0x33 => FidoError::PinAuthInvalid,
         0x34 => FidoError::PinAuthBlocked,
         0x35 => FidoError::PinNotSet,
-        0x36..=0x38 => FidoError::PinRequired,
+        0x37 => FidoError::PinPolicy,
+        0x36 | 0x38 => FidoError::PinRequired,
         0x3f | 0x3c => FidoError::UvRequired,
         0x27 | 0x2f | 0x3a | 0x2d => FidoError::Denied,
         0x2e => FidoError::NoCredential,
@@ -112,7 +116,8 @@ mod tests {
         assert!(matches!(ctap_status(0x33), Some(FidoError::PinAuthInvalid)));
         assert!(matches!(ctap_status(0x34), Some(FidoError::PinAuthBlocked)));
         assert!(matches!(ctap_status(0x35), Some(FidoError::PinNotSet)));
-        for code in [0x36, 0x37, 0x38] {
+        assert!(matches!(ctap_status(0x37), Some(FidoError::PinPolicy)));
+        for code in [0x36, 0x38] {
             assert!(
                 matches!(ctap_status(code), Some(FidoError::PinRequired)),
                 "{code:#04x}"

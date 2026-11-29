@@ -4,6 +4,7 @@
 
 mod backup;
 mod config;
+mod fido;
 mod firmware;
 mod key;
 mod pin;
@@ -58,6 +59,9 @@ pub enum Cmd {
     /// it.
     #[command(subcommand)]
     Firmware(firmware::FirmwareCmd),
+    /// The token's FIDO2 authenticator (or another one): wink, ping,
+    /// resident credentials, the FIDO PIN and reset.
+    Fido(fido::FidoArgs),
     /// Print a shell completion script for the given shell.
     Completions {
         /// Shell to generate a completion script for.
@@ -79,6 +83,7 @@ fn main() -> ExitCode {
         Cmd::Slot(cmd) => slot::run(cmd),
         Cmd::Pin(cmd) => pin::run(cmd),
         Cmd::Firmware(cmd) => firmware::run(cmd),
+        Cmd::Fido(args) => fido::run(args),
         Cmd::Completions { shell } => completions(shell),
     };
     match result {

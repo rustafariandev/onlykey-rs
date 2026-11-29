@@ -49,8 +49,8 @@ jobs:
 
   simulator:
     # The real firmware, built as a Linux program by onlykey-simulator and
-    # attached through UHID, against tests/simulator.rs and
-    # okctl/tests/simulator.rs.
+    # attached through UHID, against tests/simulator.rs,
+    # okctl/tests/simulator.rs and okctl/tests/simulator_fido.rs.
     name: simulator
     if: >-
       github.event_name == 'push' ||
@@ -103,6 +103,12 @@ jobs:
         env:
           ONLYKEY_SIM: ${{ github.workspace }}/onlykey-simulator/build/onlykey-sim
           ONLYKEY_SIM_BACKEND: uhid
+      - name: Test okctl fido against the simulator
+        if: ${{ !cancelled() && steps.library.conclusion != 'skipped' }}
+        run: cargo test -p okctl --test simulator_fido -- --nocapture
+        env:
+          ONLYKEY_SIM: ${{ github.workspace }}/onlykey-simulator/build/onlykey-sim
+          ONLYKEY_SIM_BACKEND: uhid
       - name: Upload the simulator logs
         if: failure()
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
@@ -111,3 +117,4 @@ jobs:
           path: |
             target/tmp/onlykey-sim/sim.log
             target/tmp/okctl-sim/sim.log
+            target/tmp/okctl-fido-sim/sim.log

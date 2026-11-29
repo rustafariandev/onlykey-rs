@@ -169,6 +169,70 @@ okctl \- set up and manage an OnlyKey hardware token
 .I file
 .YS
 .SY okctl
+.RI [ options ]
+.B fido
+.RB [ \-\-fido\-device
+.IR path ]
+.BR wink " | " ping
+.YS
+.SY okctl
+.RI [ options ]
+.B fido
+.RB [ \-\-fido\-device
+.IR path ]
+.B rng
+.RB [ \-\-count
+.IR n ]
+.YS
+.SY okctl
+.RI [ options ]
+.B fido
+.RB [ \-\-fido\-device
+.IR path ]
+.B credential list
+.RB [ \-\-pin\-file
+.IR file ]
+.YS
+.SY okctl
+.RI [ options ]
+.B fido
+.RB [ \-\-fido\-device
+.IR path ]
+.B credential delete
+.I id
+.RB [ \-\-pin\-file
+.IR file ]
+.RB [ \-y ]
+.YS
+.SY okctl
+.RI [ options ]
+.B fido
+.RB [ \-\-fido\-device
+.IR path ]
+.B pin set
+.RB [ \-\-new\-pin\-file
+.IR file ]
+.YS
+.SY okctl
+.RI [ options ]
+.B fido
+.RB [ \-\-fido\-device
+.IR path ]
+.B pin change
+.RB [ \-\-pin\-file
+.IR file ]
+.RB [ \-\-new\-pin\-file
+.IR file ]
+.YS
+.SY okctl
+.RI [ options ]
+.B fido
+.RB [ \-\-fido\-device
+.IR path ]
+.B reset
+.RB [ \-\-yes\-wipe\-everything ]
+.YS
+.SY okctl
 .B completions
 .I shell
 .YS
@@ -916,6 +980,84 @@ its SHA\-256, which should match the one published with the release; with
 okctl exits with an error unless it does.
 The blocks' signatures are checked only by the token's bootloader, when it
 loads them.
+.TP
+.B fido \fR...
+Commands for the token's FIDO2 authenticator, spoken to over its FIDO HID
+interface (CTAPHID and CTAP2) rather than the OnlyKey's own protocol.
+The token answers them only when unlocked and out of config mode.
+By default okctl uses the OnlyKey's FIDO interface;
+.BI \-\-fido\-device " path"
+names another authenticator by its HID path, or a part of one that names
+just one
+.RB ( "okagent devices"
+lists them).
+okctl never guesses between several.
+The FIDO PIN these commands ask for is the one websites and
+.B ssh\-keygen \-O verify\-required
+keys use, not the PIN typed on the OnlyKey's buttons.
+It is asked on the terminal with echo off, or read from a file
+.RB ( \-\-pin\-file ,
+.BR \-\-new\-pin\-file ;
+.B \-
+is standard input; one trailing newline is dropped), and never taken on
+the command line.
+.TP
+.B fido wink
+Make the authenticator show itself (CTAPHID_WINK); an OnlyKey flashes blue.
+.TP
+.B fido ping
+Send 32 random bytes with CTAPHID_PING, check that they come back unchanged,
+and print the round-trip time.
+.TP
+.B fido rng \fR[\fB\-\-count\fR \fIn\fR]
+Print
+.I n
+(1 to 255, default 32) random bytes from the authenticator's generator, in
+hex.
+This is a SoloKeys vendor command (CTAPHID 0xE0) that the OnlyKey also
+answers; other authenticators may refuse it.
+.TP
+.B fido credential list \fR[\fB\-\-pin\-file\fR \fIfile\fR]
+List the resident (discoverable) credentials, one per line: relying party,
+user name and credential ID in base64.
+Needs the FIDO PIN.
+.TP
+.B fido credential delete \fIid\fR [\fB\-\-pin\-file\fR \fIfile\fR] [\fB\-y\fR]
+Delete the resident credential with credential ID
+.I id
+(base64, as
+.B credential list
+shows it; URL-safe base64 is also taken), after the FIDO PIN, and after
+naming the credential and asking;
+.B \-y
+skips the question.
+A deleted credential cannot be recovered.
+.TP
+.B fido pin set \fR[\fB\-\-new\-pin\-file\fR \fIfile\fR]
+Set the FIDO PIN on an authenticator that has none.
+The new PIN, 4 to 63 bytes, is asked twice on the terminal.
+.TP
+.B fido pin change \fR[\fB\-\-pin\-file\fR \fIfile\fR] [\fB\-\-new\-pin\-file\fR \fIfile\fR]
+Change the FIDO PIN: the current PIN is asked once and the new one twice.
+A wrong current PIN costs one of the PIN's tries, and okctl says how many
+are left.
+.TP
+.B fido reset \fR[\fB\-\-yes\-wipe\-everything\fR]
+Reset the authenticator to its factory state (authenticatorReset): every
+FIDO credential on it is wiped, resident or not, so every site and
+.B sk\-
+SSH key registered with it stops working, and its FIDO PIN is removed.
+On an OnlyKey only the FIDO side is reset; its slots, keys and own PIN are
+kept.
+okctl asks twice, the second time for the word
+.BR wipe ;
+.B \-\-yes\-wipe\-everything
+skips both questions, and there is no
+.BR \-y .
+The authenticator then waits for a touch.
+Many authenticators accept a reset only within seconds of being plugged in;
+if one refuses, replug it and run the command again at once with
+.BR \-\-yes\-wipe\-everything .
 .TP
 .BI "completions " shell
 Print a completion script for

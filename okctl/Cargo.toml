@@ -25,6 +25,9 @@ ssh-key = { version = "0.6.7", features = ["ed25519", "p256", "rsa", "encryption
 # and Curve25519 crates are the ones ssh-key and okagent already use).
 pgp = { version = "=0.21.1", default-features = false }
 rsa = "0.9.10"
+# FIDO credential IDs, as `okctl fido credential list` shows them.
+base64ct = { version = "1.8", features = ["alloc"] }
+tracing = "0.1"
 
 [dev-dependencies]
 onlykey-agent = { path = "..", version = "3.0.0", features = ["test-util"] }

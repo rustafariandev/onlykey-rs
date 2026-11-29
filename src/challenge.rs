@@ -236,8 +236,9 @@ fn answer(line: &str) -> PinAnswer {
 
 /// `text` in Normalization Form C, written into a buffer that never grows,
 /// so the returned, wiped one is the only full copy. NFC is at most three
-/// times as long as its input in UTF-8 (UAX #15).
-fn nfc(text: &str) -> Zeroizing<String> {
+/// times as long as its input in UTF-8 (UAX #15). CTAP2 wants a PIN in
+/// this form before it is hashed or sent.
+pub fn nfc(text: &str) -> Zeroizing<String> {
     use unicode_normalization::UnicodeNormalization;
     let mut normalized = Zeroizing::new(String::with_capacity(3 * text.len()));
     normalized.extend(text.nfc());

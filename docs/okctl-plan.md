@@ -43,9 +43,9 @@ Only the command line is missing. These can move in any order.
 | `webcryptpolicy 0-2` | `okctl config set web-crypt-policy` (done) | added `Setting::WebCryptPolicy` |
 | `backupkeymode 0` (unlock) | `okctl config set backup-key unlocked` (done) | added `Setting::PermitBackupKeyChanges` |
 | `decryptpqc`, `loadpqc` | `okctl kem decapsulate RSAn --ciphertext F` (done), `okctl key load RSAn --type pqc-pgp F` (done, from the 160-byte seed blob in hex as `setkey PQCn p` takes it; `loadpqc`'s armored OpenPGP key needs a Node.js bridge in onlykey-cli and is left out) | added `pqc::set_composite_key` and `composite_decrypt`; also `okctl kem public-key` and `kem decapsulate` for the stored and derived ML-KEM and X-Wing keys (done) |
-| `wink`, `ping`, `rng` | `okctl fido wink / ping`, `okctl rng` | CTAPHID WINK and PING, and the OnlyKey RNG request |
-| `credential` (list, delete) | `okctl fido credential list / delete` | `credman::enumerate` exists; deleting does not |
-| `set-pin`, `change-pin` | `okctl fido pin set / change` | CTAP2 clientPin setPIN and changePIN (`pin.rs` already does key agreement) |
+| `wink`, `ping`, `rng` | `okctl fido wink / ping / rng` (done) | `CtapHid::wink`, `ping`, `random_bytes`; rng is the SoloKeys vendor CTAPHID command 0xE0, which the OnlyKey's FIDO code (derived from Solo's) answers |
+| `credential` (list, delete) | `okctl fido credential list / delete` (done) | `credman::enumerate`, `credman::delete_credential` |
+| `set-pin`, `change-pin` | `okctl fido pin set / change` (done) | `pin::set_pin`, `pin::change_pin` |
 
 Also for Phase 2, found while moving `key load`:
 
@@ -60,7 +60,7 @@ Also for Phase 2, found while moving `key load`:
 | onlykey-cli | okctl | Notes |
 | --- | --- | --- |
 | `signpqc` | `okctl pqc sign SLOT --half ecc\|pqc --digest F` (done) | added `pqc::composite_sign`: Ed25519 or ML-DSA-65; requests match onlykey-cli (`tests/goldens_pqc.json`) |
-| `reset` | `okctl fido reset` | wipes every FIDO credential; ask twice |
+| `reset` | `okctl fido reset` (done) | `ctap::reset`; wipes every FIDO credential, so it asks twice and only `--yes-wipe-everything` skips that |
 | `loadfirmware` | `okctl firmware update FILE` (done), `okctl firmware verify FILE` (done) | `firmware`: `Firmware::parse`, `OnlyKey::request_bootloader`, `wait_for_bootloader`, `Bootloader::load`, `update`; tested against onlykey 1.3.1's writes (`tests/goldens_firmware.json`), never on hardware or the simulator, which has no bootloader |
 
 ### Left out

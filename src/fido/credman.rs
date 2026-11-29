@@ -1,5 +1,6 @@
-//! CTAP2 `authenticatorCredentialManagement`: listing the resident
-//! (discoverable) credentials an authenticator holds.
+//! CTAP2 `authenticatorCredentialManagement` (CTAP 2.1 §6.8): listing the
+//! resident (discoverable) credentials an authenticator holds, and deleting
+//! one.
 //!
 //! `ssh-keygen -O resident` stores the key on the authenticator, and `ssh-add
 //! -K` reads it back. OpenSSH's reading loses whether the key was enrolled
@@ -33,6 +34,8 @@ const ENUMERATE_RPS_BEGIN: u8 = 0x02;
 const ENUMERATE_RPS_GET_NEXT: u8 = 0x03;
 const ENUMERATE_CREDENTIALS_BEGIN: u8 = 0x04;
 const ENUMERATE_CREDENTIALS_GET_NEXT: u8 = 0x05;
+/// `deleteCredential` (CTAP 2.1 §6.8.5).
+const DELETE_CREDENTIAL: u8 = 0x06;
 
 /// The credProtect level that hides a credential from requests without
 /// user verification: `userVerificationRequired`.
@@ -94,6 +97,67 @@ pub fn enumerate<T: HidTransport>(
         result => result?,
     };
     enumerate_credentials_of(hid, cmd, protocol, token, rps)
+}
+
+/// Delete the resident credential `credential_id` with `deleteCredential`
+/// (CTAP 2.1 §6.8.5), authorised by a PIN token from `protocol` (CTAP2.1
+/// authenticators want one with the credential management permission).
+/// `subCommandParams` is `{2: credentialId}`, a PublicKeyCredentialDescriptor,
+/// and `pinUvAuthParam` covers `0x06 || subCommandParams`.
+///
+/// An ID the authenticator does not hold fails with
+/// [`FidoError::NoCredential`]. As for [`enumerate`], a CTAP2.1-preview key
+/// that lists `credMgmt` but does not know 0x0A is asked again with 0x41.
+pub fn delete_credential<T: HidTransport>(
+    hid: &mut CtapHid<T>,
+    info: &Info,
+    protocol: PinProtocol,
+    token: &[u8],
+    credential_id: &[u8],
+) -> Result<(), FidoError> {
+    let cmd = command_byte(info).ok_or(FidoError::Unsupported)?;
+    let params = credential_params(credential_id)?;
+    let delete = |hid: &mut CtapHid<T>, cmd| {
+        command(
+            hid,
+            &request(
+                cmd,
+                DELETE_CREDENTIAL,
+                Some(&params),
+                Some((protocol, token)),
+            )?,
+        )
+    };
+    match delete(hid, cmd) {
+        Err(FidoError::Ctap(INVALID_COMMAND))
+            if cmd == CREDENTIAL_MANAGEMENT
+                && info.versions.iter().any(|v| v == "FIDO_2_1_PRE") =>
+        {
+            tracing::debug!("credential management 0x0A unknown; trying the preview command");
+            delete(hid, CREDENTIAL_MANAGEMENT_PREVIEW)?;
+        }
+        result => {
+            result?;
+        }
+    }
+    Ok(())
+}
+
+/// `subCommandParams` for deleting a credential: `{2: {"id": id, "type":
+/// "public-key"}}`, the descriptor's text keys in canonical order (shorter
+/// first).
+fn credential_params(credential_id: &[u8]) -> Result<Vec<u8>, FidoError> {
+    let mut params = Vec::new();
+    Encoder::new(&mut params)
+        .map(1)
+        .and_then(|e| e.u8(2))
+        .and_then(|e| e.map(2))
+        .and_then(|e| e.str("id"))
+        .and_then(|e| e.bytes(credential_id))
+        .and_then(|e| e.str("type"))
+        .and_then(|e| e.str("public-key"))
+        .map_err(|e| FidoError::Cbor(e.to_string()))?;
+    Ok(params)
 }
 
 fn enumerate_with<T: HidTransport>(
@@ -178,6 +242,11 @@ fn enumerate_rps<T: HidTransport>(
         Err(FidoError::NoCredential) => return Ok(Vec::new()),
         result => result?,
     };
+    // An OnlyKey says so with an empty success instead (ctap.cpp,
+    // ctap_cred_mgmt: `rk_stored == 0` returns 0 with no map).
+    if first.is_empty() {
+        return Ok(Vec::new());
+    }
     let (rp, total) = parse_rp(&first)?;
     let mut rps = vec![rp];
     for _ in 1..enumeration_count(total)? {
@@ -626,5 +695,104 @@ mod tests {
         assert_eq!(credential.public_key, p256);
         assert_eq!(credential.cred_protect, None);
         assert_eq!(total, None);
+    }
+
+    /// The authorised `deleteCredential`, byte for byte, with the HMAC
+    /// computed with Python's `hmac` over `06 || subCommandParams`.
+    #[test]
+    fn delete_credential_matches_canonical_bytes() {
+        let params = credential_params(&[0xC1; 4]).unwrap();
+        assert_eq!(
+            hex::encode(&params),
+            "a102a262696444c1c1c1c164747970656a7075626c69632d6b6579"
+        );
+        let request = request(
+            CREDENTIAL_MANAGEMENT,
+            DELETE_CREDENTIAL,
+            Some(&params),
+            Some((PinProtocol::V1, &[0x44; 16])),
+        )
+        .unwrap();
+        let expected = [
+            "0a",   // authenticatorCredentialManagement
+            "a4",   // map(4)
+            "0106", // subCommand: deleteCredential
+            "02",
+            "a102a262696444c1c1c1c164747970656a7075626c69632d6b6579", // {2: descriptor}
+            "0301",                                                   // pinUvAuthProtocol 1
+            "0450",
+            "d7960a84153eb602281d929ef0e88892", // pinUvAuthParam
+        ]
+        .concat();
+        assert_eq!(hex::encode(request), expected);
+    }
+
+    /// A credential management token from the fake, as the command gets one.
+    fn token(hid: &mut CtapHid<FakeFido>) -> (Info, PinProtocol, zeroize::Zeroizing<Vec<u8>>) {
+        let info = get_info(hid).unwrap();
+        let protocol = info.protocol().unwrap();
+        let token = pin::pin_token(hid, protocol, "1234", None).unwrap();
+        (info, protocol, token)
+    }
+
+    #[test]
+    fn deletes_a_resident_credential() {
+        for preview_only in [false, true] {
+            let mut device = resident_fake(1);
+            if preview_only {
+                device = device.credential_management_preview_only();
+            }
+            let mut hid = CtapHid::new(device);
+            let (info, protocol, token) = token(&mut hid);
+            // An ID it does not hold is refused, and nothing is deleted.
+            let missing = delete_credential(&mut hid, &info, protocol, &token, &[1, 2]);
+            assert!(
+                matches!(missing, Err(FidoError::NoCredential)),
+                "{missing:?}"
+            );
+            assert!(!hid.transport().credential_gone());
+            delete_credential(&mut hid, &info, protocol, &token, &[9, 8, 7]).unwrap();
+            assert!(hid.transport().credential_gone());
+            assert!(
+                enumerate(&mut hid, &info, protocol, &token)
+                    .unwrap()
+                    .is_empty()
+            );
+        }
+    }
+
+    #[test]
+    fn deleting_needs_a_valid_token() {
+        let mut hid = CtapHid::new(resident_fake(1));
+        let (info, protocol, _) = token(&mut hid);
+        let result = delete_credential(&mut hid, &info, protocol, &[0; 32], &[9, 8, 7]);
+        assert!(
+            matches!(result, Err(FidoError::PinAuthInvalid)),
+            "{result:?}"
+        );
+        assert!(!hid.transport().credential_gone());
+    }
+
+    /// An OnlyKey with no resident credentials answers enumerateRPsBegin
+    /// with an empty success, which lists nothing.
+    #[test]
+    fn an_empty_success_lists_nothing() {
+        let mut hid = CtapHid::new(resident_fake(1).empty_listing_when_none());
+        let (info, protocol, token) = token(&mut hid);
+        delete_credential(&mut hid, &info, protocol, &token, &[9, 8, 7]).unwrap();
+        assert!(
+            enumerate(&mut hid, &info, protocol, &token)
+                .unwrap()
+                .is_empty()
+        );
+    }
+
+    #[test]
+    fn deleting_needs_credential_management() {
+        let mut hid =
+            CtapHid::new(FakeFido::new(&[0x42; 32], "ssh:", &[1], 0x01).with_pin("1234", 8, &[1]));
+        let (info, protocol, token) = token(&mut hid);
+        let result = delete_credential(&mut hid, &info, protocol, &token, &[1]);
+        assert!(matches!(result, Err(FidoError::Unsupported)), "{result:?}");
     }
 }

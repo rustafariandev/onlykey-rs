@@ -35,6 +35,10 @@ pub const AUTHENTICATOR_CLIENT_PIN: u8 = 0x06;
 /// `authenticatorClientPIN` subcommands.
 pub const GET_RETRIES: u8 = 0x01;
 pub const GET_KEY_AGREEMENT: u8 = 0x02;
+/// `setPIN` (CTAP 2.1 §6.5.5.5), for an authenticator with no PIN yet.
+pub const SET_PIN: u8 = 0x03;
+/// `changePIN` (CTAP 2.1 §6.5.5.6).
+pub const CHANGE_PIN: u8 = 0x04;
 pub const GET_PIN_TOKEN: u8 = 0x05;
 /// `getPinUvAuthTokenUsingPinWithPermissions`, CTAP2.1's token request that
 /// names what the token may be used for.
@@ -363,6 +367,115 @@ fn token_length_ok(protocol: PinProtocol, len: usize) -> bool {
         PinProtocol::V1 => len == 16 || len == 32,
         PinProtocol::V2 => len == 32,
     }
+}
+
+/// The smallest `paddedNewPin`: the new PIN padded with zero bytes to 64
+/// (CTAP 2.1 §6.5.5.5).
+pub const PADDED_PIN_LEN: usize = 64;
+
+/// Give an authenticator that has no PIN the PIN `new_pin`, with `setPIN`
+/// (CTAP 2.1 §6.5.5.5): after a key agreement, `newPinEnc` is the PIN
+/// padded with zeros to 64 bytes and encrypted under the shared secret, and
+/// `pinUvAuthParam` is `authenticate(sharedSecret, newPinEnc)`.
+///
+/// An authenticator that already has a PIN refuses, typically with
+/// [`FidoError::PinAuthInvalid`]; [`get_info`]'s `client_pin` says which it
+/// is beforehand.
+pub fn set_pin<T: HidTransport>(
+    hid: &mut CtapHid<T>,
+    protocol: PinProtocol,
+    new_pin: &str,
+) -> Result<(), FidoError> {
+    if !pin_length_ok(new_pin) {
+        return Err(FidoError::PinLength);
+    }
+    let device_key = key_agreement(hid, protocol)?;
+    let platform = SecretKey::random(&mut OsRng);
+    let secret = shared_secret(protocol, &platform, &device_key);
+    let new_pin_enc = protocol.encrypt(&secret, &padded_pin(new_pin)?[..])?;
+    let param = protocol.authenticate(&secret, &new_pin_enc);
+    let request = new_pin_request(protocol, &platform.public_key(), &param, &new_pin_enc, None)?;
+    command(hid, &request)?;
+    Ok(())
+}
+
+/// Replace the PIN `current_pin` with `new_pin`, with `changePIN` (CTAP 2.1
+/// §6.5.5.6): as [`set_pin`], plus `pinHashEnc`, the first 16 bytes of
+/// SHA-256 of the current PIN encrypted under the shared secret, and
+/// `pinUvAuthParam` is `authenticate(sharedSecret, newPinEnc ||
+/// pinHashEnc)`.
+///
+/// A wrong current PIN fails with [`FidoError::PinInvalid`] and costs one
+/// of its tries, as for [`pin_token`].
+pub fn change_pin<T: HidTransport>(
+    hid: &mut CtapHid<T>,
+    protocol: PinProtocol,
+    current_pin: &str,
+    new_pin: &str,
+) -> Result<(), FidoError> {
+    if !pin_length_ok(current_pin) || !pin_length_ok(new_pin) {
+        return Err(FidoError::PinLength);
+    }
+    let device_key = key_agreement(hid, protocol)?;
+    let platform = SecretKey::random(&mut OsRng);
+    let secret = shared_secret(protocol, &platform, &device_key);
+    let new_pin_enc = protocol.encrypt(&secret, &padded_pin(new_pin)?[..])?;
+    let pin_hash = Zeroizing::new(Sha256::digest(current_pin.as_bytes()));
+    let pin_hash_enc = protocol.encrypt(&secret, &pin_hash[..16])?;
+    let mut message = new_pin_enc.clone();
+    message.extend_from_slice(&pin_hash_enc);
+    let param = protocol.authenticate(&secret, &message);
+    let request = new_pin_request(
+        protocol,
+        &platform.public_key(),
+        &param,
+        &new_pin_enc,
+        Some(&pin_hash_enc),
+    )?;
+    command(hid, &request)?;
+    Ok(())
+}
+
+/// `pin` padded on the right with zero bytes to [`PADDED_PIN_LEN`].
+fn padded_pin(pin: &str) -> Result<Zeroizing<[u8; PADDED_PIN_LEN]>, FidoError> {
+    let bytes = pin.as_bytes();
+    if bytes.len() > MAX_PIN_BYTES {
+        return Err(FidoError::PinLength);
+    }
+    let mut padded = Zeroizing::new([0u8; PADDED_PIN_LEN]);
+    padded[..bytes.len()].copy_from_slice(bytes);
+    Ok(padded)
+}
+
+/// A `setPIN` or, with `pin_hash_enc`, `changePIN` request: after the
+/// protocol (1) and subcommand (2), `keyAgreement` (3), `pinUvAuthParam`
+/// (4), `newPinEnc` (5) and `pinHashEnc` (6), in canonical key order.
+fn new_pin_request(
+    protocol: PinProtocol,
+    platform: &PublicKey,
+    param: &[u8],
+    new_pin_enc: &[u8],
+    pin_hash_enc: Option<&[u8]>,
+) -> Result<Vec<u8>, FidoError> {
+    let mut extra = Vec::new();
+    let mut e = Encoder::new(&mut extra);
+    e.u8(3).map_err(|e| FidoError::Cbor(e.to_string()))?;
+    encode_cose_key(&mut e, platform)?;
+    e.u8(4)
+        .and_then(|e| e.bytes(param))
+        .and_then(|e| e.u8(5))
+        .and_then(|e| e.bytes(new_pin_enc))
+        .map_err(|e| FidoError::Cbor(e.to_string()))?;
+    let (sub_command, pairs) = match pin_hash_enc {
+        None => (SET_PIN, 3),
+        Some(pin_hash_enc) => {
+            e.u8(6)
+                .and_then(|e| e.bytes(pin_hash_enc))
+                .map_err(|e| FidoError::Cbor(e.to_string()))?;
+            (CHANGE_PIN, 4)
+        }
+    };
+    client_pin_request_with(protocol, sub_command, pairs, &extra)
 }
 
 /// The authenticator's key agreement public key, from `getKeyAgreement`.
@@ -851,5 +964,158 @@ mod tests {
         assert!(pin_length_ok("ééé1"));
         assert!(pin_length_ok(&"x".repeat(63)));
         assert!(!pin_length_ok(&"x".repeat(64)));
+    }
+
+    /// newPinEnc and pinUvAuthParam under protocol 1 for the fixed agreement
+    /// above, new PIN "4321" and current PIN "1234", checked against bytes
+    /// computed with Python's `cryptography` and `hmac`: AES-256-CBC with a
+    /// zero IV over the PIN padded to 64 bytes, then the first 16 bytes of
+    /// HMAC-SHA-256 over newPinEnc (setPIN) or newPinEnc || pinHashEnc
+    /// (changePIN).
+    #[test]
+    fn protocol_one_new_pin_matches_a_fixed_vector() {
+        let secret = hex::decode(FIXED_V1_SECRET).unwrap();
+        let new_pin_enc = PinProtocol::V1
+            .encrypt(&secret, &padded_pin("4321").unwrap()[..])
+            .unwrap();
+        assert_eq!(
+            hex::encode(&new_pin_enc),
+            "2c9d423bca236c0c1b2ca0b6583d1f9a5a43698a6acff041978d447dfc51d168\
+             955d5fab005c7c7dc3b3ea810693c8fd72a21c08be11c54d6fda4c999513752f"
+        );
+        assert_eq!(
+            hex::encode(PinProtocol::V1.authenticate(&secret, &new_pin_enc)),
+            "09690bf9ec885fc1ffa4b3dd7a53ebe7"
+        );
+        let mut message = new_pin_enc.clone();
+        message.extend_from_slice(&hex::decode(FIXED_V1_PIN_HASH_ENC).unwrap());
+        assert_eq!(
+            hex::encode(PinProtocol::V1.authenticate(&secret, &message)),
+            "351750312c08f976446834693521cb9f"
+        );
+    }
+
+    #[test]
+    fn pins_are_padded_to_64_bytes() {
+        let padded = padded_pin("1234").unwrap();
+        assert_eq!(&padded[..4], b"1234");
+        assert!(padded[4..].iter().all(|&b| b == 0));
+        assert_eq!(padded_pin(&"x".repeat(63)).unwrap()[62], b'x');
+        assert!(padded_pin(&"x".repeat(64)).is_err());
+    }
+
+    /// setPIN carries keys 1 to 5 and changePIN 1 to 6, in canonical order.
+    #[test]
+    fn new_pin_requests_are_laid_out_in_canonical_order() {
+        let platform = secret_key(0x11).public_key();
+        let mut cose = Vec::new();
+        encode_cose_key(&mut Encoder::new(&mut cose), &platform).unwrap();
+        let set =
+            new_pin_request(PinProtocol::V1, &platform, &[0xAA; 16], &[0xBB; 64], None).unwrap();
+        let expected = [
+            "06a5", // authenticatorClientPIN, map(5)
+            "0101", // pinUvAuthProtocol 1
+            "0203", // subCommand: setPIN
+            "03",   // keyAgreement
+            &hex::encode(&cose),
+            "0450", // pinUvAuthParam
+            &"aa".repeat(16),
+            "055840", // newPinEnc
+            &"bb".repeat(64),
+        ]
+        .concat();
+        assert_eq!(hex::encode(&set), expected);
+        let change = new_pin_request(
+            PinProtocol::V2,
+            &platform,
+            &[0xAA; 32],
+            &[0xBB; 80],
+            Some(&[0xCC; 32]),
+        )
+        .unwrap();
+        let expected = [
+            "06a6", // map(6)
+            "0102", // pinUvAuthProtocol 2
+            "0204", // subCommand: changePIN
+            "03",
+            &hex::encode(&cose),
+            "045820",
+            &"aa".repeat(32),
+            "055850",
+            &"bb".repeat(80),
+            "065820", // pinHashEnc
+            &"cc".repeat(32),
+        ]
+        .concat();
+        assert_eq!(hex::encode(&change), expected);
+    }
+
+    use crate::fido::fake::FakeFido;
+
+    fn fake() -> FakeFido {
+        FakeFido::new(&[0x42; 32], "ssh:", &[1, 2, 3, 4], 0x01)
+    }
+
+    /// The fake takes a PIN set and then changed under either protocol,
+    /// and the new PIN then gets a token.
+    #[test]
+    fn sets_and_changes_a_pin() {
+        for protocols in [&[1u8][..], &[2], &[1, 2]] {
+            let mut hid = CtapHid::new(fake().with_pin_unset(protocols));
+            let info = get_info(&mut hid).unwrap();
+            assert_eq!(info.client_pin, Some(false));
+            let protocol = info.protocol().unwrap();
+            // No PIN, no token.
+            assert!(matches!(
+                pin_token(&mut hid, protocol, "1234", None),
+                Err(FidoError::PinNotSet)
+            ));
+            set_pin(&mut hid, protocol, "1234").unwrap();
+            assert_eq!(hid.transport().current_pin(), Some("1234"));
+            assert_eq!(get_info(&mut hid).unwrap().client_pin, Some(true));
+            // A second setPIN is refused now that there is one.
+            assert!(matches!(
+                set_pin(&mut hid, protocol, "5678"),
+                Err(FidoError::PinAuthInvalid)
+            ));
+            change_pin(&mut hid, protocol, "1234", "ünïcødé").unwrap();
+            assert_eq!(hid.transport().current_pin(), Some("ünïcødé"));
+            pin_token(&mut hid, protocol, "ünïcødé", None).unwrap();
+        }
+    }
+
+    #[test]
+    fn a_wrong_current_pin_is_refused_and_costs_a_try() {
+        let mut hid = CtapHid::new(fake().with_pin("1234", 8, &[1]));
+        let result = change_pin(&mut hid, PinProtocol::V1, "0000", "5678");
+        assert!(matches!(result, Err(FidoError::PinInvalid)), "{result:?}");
+        assert_eq!(hid.transport().current_pin(), Some("1234"));
+        assert_eq!(retries(&mut hid, PinProtocol::V1).unwrap(), 7);
+    }
+
+    /// PINs of the wrong length never reach the authenticator.
+    #[test]
+    fn bad_new_pins_are_refused_before_sending() {
+        let mut hid = CtapHid::new(fake().with_pin_unset(&[1]));
+        for pin in ["123", &"x".repeat(64)] {
+            assert!(matches!(
+                set_pin(&mut hid, PinProtocol::V1, pin),
+                Err(FidoError::PinLength)
+            ));
+        }
+        assert_eq!(hid.transport().current_pin(), None);
+        let mut hid = CtapHid::new(fake().with_pin("1234", 8, &[1]));
+        assert!(matches!(
+            change_pin(&mut hid, PinProtocol::V1, "1234", "12"),
+            Err(FidoError::PinLength)
+        ));
+        assert_eq!(hid.transport().current_pin(), Some("1234"));
+    }
+
+    #[test]
+    fn changing_needs_a_pin_set() {
+        let mut hid = CtapHid::new(fake().with_pin_unset(&[1]));
+        let result = change_pin(&mut hid, PinProtocol::V1, "1234", "5678");
+        assert!(matches!(result, Err(FidoError::PinNotSet)), "{result:?}");
     }
 }

@@ -10,14 +10,21 @@
 //! `authenticatorClientPIN` subcommands the agent uses, under both PIN/UV
 //! auth protocols, and checks `pinUvAuthParam` on getAssertion. With
 //! [`FakeFido::resident`] its credential is a resident one, listed by
-//! credential management.
+//! credential management and deleted by it.
+//!
+//! It also answers what `okctl fido` sends: `CTAPHID_PING`, `CTAPHID_WINK`,
+//! the vendor `CTAPHID_GETRNG`, clientPIN `setPIN` and `changePIN` (a PIN
+//! starts unset with [`FakeFido::with_pin_unset`]) and `authenticatorReset`.
 
 use super::credman::{CREDENTIAL_MANAGEMENT, CREDENTIAL_MANAGEMENT_PREVIEW};
-use super::ctap::AUTHENTICATOR_GET_ASSERTION;
-use super::ctaphid::{CTAPHID_CANCEL, CTAPHID_CBOR, CTAPHID_INIT, CTAPHID_KEEPALIVE};
+use super::ctap::{AUTHENTICATOR_GET_ASSERTION, AUTHENTICATOR_RESET};
+use super::ctaphid::{
+    CAPABILITY_WINK, CTAPHID_CANCEL, CTAPHID_CBOR, CTAPHID_ERROR, CTAPHID_GETRNG, CTAPHID_INIT,
+    CTAPHID_KEEPALIVE, CTAPHID_PING, CTAPHID_WINK, ERR_INVALID_CMD,
+};
 use super::pin::{
-    self, AUTHENTICATOR_CLIENT_PIN, AUTHENTICATOR_GET_INFO, GET_KEY_AGREEMENT, GET_PIN_TOKEN,
-    GET_RETRIES, PinProtocol,
+    self, AUTHENTICATOR_CLIENT_PIN, AUTHENTICATOR_GET_INFO, CHANGE_PIN, GET_KEY_AGREEMENT,
+    GET_PIN_TOKEN, GET_RETRIES, PinProtocol, SET_PIN,
 };
 use crate::protocol::Report;
 use crate::transport::{HidTransport, TransportError};
@@ -42,7 +49,8 @@ const WRONG_PINS_BEFORE_REPLUG: u8 = 3;
 
 /// The PIN state of a [`FakeFido`] built with [`FakeFido::with_pin`].
 struct PinState {
-    pin: String,
+    /// `None` until a PIN is set.
+    pin: Option<String>,
     retries: u8,
     wrong_in_a_row: u8,
     protocols: Vec<u8>,
@@ -74,6 +82,20 @@ pub struct FakeFido {
     pin: Option<PinState>,
     id: Option<String>,
     resident: Option<Resident>,
+    /// The credential was deleted, or the device reset.
+    credential_gone: bool,
+    winks: u32,
+    resets: u32,
+    /// Refuse `authenticatorReset` with `CTAP2_ERR_NOT_ALLOWED`, as a device
+    /// plugged in too long ago does.
+    refuse_reset: bool,
+    /// Answer the vendor `CTAPHID_GETRNG`.
+    vendor_rng: bool,
+    /// Offer `CTAPHID_WINK` in the `CTAPHID_INIT` reply.
+    wink_capability: bool,
+    /// Answer an enumeration with nothing to list with an empty success,
+    /// as an OnlyKey does, rather than `CTAP2_ERR_NO_CREDENTIALS`.
+    empty_listing: bool,
 }
 
 /// The resident side of a [`FakeFido`] built with [`FakeFido::resident`].
@@ -108,6 +130,13 @@ impl FakeFido {
             pin: None,
             id: None,
             resident: None,
+            credential_gone: false,
+            winks: 0,
+            resets: 0,
+            refuse_reset: false,
+            vendor_rng: true,
+            wink_capability: true,
+            empty_listing: false,
         }
     }
 
@@ -116,7 +145,7 @@ impl FakeFido {
     /// carrying a valid `pinUvAuthParam` reports the user verified.
     pub fn with_pin(mut self, pin: &str, retries: u8, protocols: &[u8]) -> Self {
         self.pin = Some(PinState {
-            pin: pin.to_owned(),
+            pin: Some(pin.to_owned()),
             retries,
             wrong_in_a_row: 0,
             protocols: protocols.to_vec(),
@@ -124,6 +153,63 @@ impl FakeFido {
             token: None,
             token_requests: 0,
         });
+        self
+    }
+
+    /// Support PINs over PIN/UV auth `protocols`, but have none set yet,
+    /// as a new authenticator.
+    pub fn with_pin_unset(self, protocols: &[u8]) -> Self {
+        let mut fake = self.with_pin("", PIN_RETRIES, protocols);
+        if let Some(state) = &mut fake.pin {
+            state.pin = None;
+        }
+        fake
+    }
+
+    /// The PIN set now, if any.
+    pub fn current_pin(&self) -> Option<&str> {
+        self.pin.as_ref().and_then(|p| p.pin.as_deref())
+    }
+
+    /// Whether the credential has been deleted, or the device reset.
+    pub fn credential_gone(&self) -> bool {
+        self.credential_gone
+    }
+
+    /// How many `CTAPHID_WINK` requests the device received.
+    pub fn winks(&self) -> u32 {
+        self.winks
+    }
+
+    /// How many resets the device carried out.
+    pub fn resets(&self) -> u32 {
+        self.resets
+    }
+
+    /// Refuse `authenticatorReset` with `CTAP2_ERR_NOT_ALLOWED`, as a key
+    /// plugged in more than a few seconds ago does.
+    pub fn refusing_reset(mut self) -> Self {
+        self.refuse_reset = true;
+        self
+    }
+
+    /// Answer the vendor `CTAPHID_GETRNG` with `ERR_INVALID_CMD`, as an
+    /// authenticator without it does.
+    pub fn without_rng(mut self) -> Self {
+        self.vendor_rng = false;
+        self
+    }
+
+    /// Leave `CTAPHID_WINK` out of the `CTAPHID_INIT` capabilities.
+    pub fn without_wink(mut self) -> Self {
+        self.wink_capability = false;
+        self
+    }
+
+    /// Answer `enumerateRPsBegin` with an empty success when there is
+    /// nothing to list, as an OnlyKey does.
+    pub fn empty_listing_when_none(mut self) -> Self {
+        self.empty_listing = true;
         self
     }
 
@@ -246,7 +332,7 @@ impl FakeFido {
             if self.incoming.len() == total {
                 self.pending = None;
                 let message = std::mem::take(&mut self.incoming);
-                self.process(cmd, &message);
+                self.dispatch(cmd, &message);
             }
             return;
         }
@@ -257,19 +343,41 @@ impl FakeFido {
                 self.waiting = false;
                 self.out.clear();
             }
-            CTAPHID_CBOR => {
+            _ => {
                 let bcnt = ((report[5] as usize) << 8) | report[6] as usize;
                 self.incoming.clear();
                 let head = bcnt.min(57);
                 self.incoming.extend_from_slice(&report[7..7 + head]);
                 if bcnt <= 57 {
                     let message = std::mem::take(&mut self.incoming);
-                    self.process(cmd, &message);
+                    self.dispatch(cmd, &message);
                 } else {
                     self.pending = Some((cmd, bcnt));
                 }
             }
-            _ => self.push_message(self.cid, super::ctaphid::CTAPHID_ERROR, &[0x01]),
+        }
+    }
+
+    /// Act on a whole CTAPHID message.
+    fn dispatch(&mut self, cmd: u8, message: &[u8]) {
+        match cmd {
+            CTAPHID_CBOR => self.process(cmd, message),
+            CTAPHID_PING => self.push_message(self.cid, cmd, message),
+            CTAPHID_WINK if self.wink_capability => {
+                self.winks += 1;
+                self.push_message(self.cid, cmd, &[]);
+            }
+            // As the firmware does: the count is the first byte, 0 is 57.
+            CTAPHID_GETRNG if self.vendor_rng => {
+                let count = match message.first() {
+                    Some(0) | None => 57,
+                    Some(&n) => usize::from(n),
+                };
+                let mut bytes = vec![0u8; count];
+                OsRng.fill_bytes(&mut bytes);
+                self.push_message(self.cid, cmd, &bytes);
+            }
+            _ => self.push_message(self.cid, CTAPHID_ERROR, &[ERR_INVALID_CMD]),
         }
     }
 
@@ -278,7 +386,13 @@ impl FakeFido {
         let mut payload = Vec::new();
         payload.extend_from_slice(nonce);
         payload.extend_from_slice(&FAKE_CID.to_be_bytes());
-        payload.extend_from_slice(&[0x02, 0x01, 0x00, 0x00, 0x01]);
+        // Protocol 2, version 1.0.0, then the capabilities.
+        let capabilities = if self.wink_capability {
+            CAPABILITY_WINK
+        } else {
+            0
+        };
+        payload.extend_from_slice(&[0x02, 0x01, 0x00, 0x00, capabilities]);
         self.push_message(request_cid, CTAPHID_INIT, &payload);
     }
 
@@ -290,6 +404,7 @@ impl FakeFido {
                 let reply = self.get_info();
                 self.push_message(self.cid, cmd, &reply);
             }
+            Some((&AUTHENTICATOR_RESET, _)) => self.reset(cmd),
             Some((&AUTHENTICATOR_CLIENT_PIN, params)) if self.pin.is_some() => {
                 let reply = self.client_pin(params);
                 self.push_message(self.cid, cmd, &reply);
@@ -328,7 +443,7 @@ impl FakeFido {
             e.u8(4)
                 .and_then(|e| e.map(if resident { 2 } else { 1 }))
                 .and_then(|e| e.str("clientPin"))
-                .and_then(|e| e.bool(true))
+                .and_then(|e| e.bool(state.pin.is_some()))
                 .expect("vec write");
             if resident {
                 e.str("credMgmt")
@@ -369,8 +484,14 @@ impl FakeFido {
                 e.map(1).and_then(|e| e.u8(1)).expect("vec write");
                 pin::encode_cose_key(&mut e, &state.key_agreement.public_key()).expect("vec write");
             }
+            SET_PIN | CHANGE_PIN => {
+                return new_pin(state, protocol, &request);
+            }
             GET_PIN_TOKEN => {
                 state.token_requests += 1;
+                let Some(current) = &state.pin else {
+                    return vec![0x35]; // CTAP2_ERR_PIN_NOT_SET
+                };
                 if state.retries == 0 {
                     return vec![0x32]; // CTAP2_ERR_PIN_BLOCKED
                 }
@@ -385,7 +506,7 @@ impl FakeFido {
                 let secret = pin::shared_secret(protocol, &state.key_agreement, &platform);
                 // A device makes a fresh key agreement key after each try.
                 state.key_agreement = SecretKey::random(&mut OsRng);
-                let expected = &Sha256::digest(state.pin.as_bytes())[..16];
+                let expected = &Sha256::digest(current.as_bytes())[..16];
                 let matches = protocol
                     .decrypt(&secret, &pin_hash_enc)
                     .is_ok_and(|given| given.as_slice() == expected);
@@ -424,7 +545,7 @@ impl FakeFido {
         };
         let resident = self.resident.as_ref().expect("checked by the caller");
         let rp_id_hash = Sha256::digest(self.application.as_bytes());
-        if matches!(request.sub_command, 0x02 | 0x04) {
+        if matches!(request.sub_command, 0x02 | 0x04 | 0x06) {
             let token = self.pin.as_ref().and_then(|p| p.token.as_ref());
             let mut message = vec![request.sub_command];
             message.extend_from_slice(&request.params);
@@ -438,9 +559,26 @@ impl FakeFido {
                 return vec![0x33]; // CTAP2_ERR_PIN_AUTH_INVALID
             }
         }
+        if self.credential_gone && matches!(request.sub_command, 0x02 | 0x04 | 0x06) {
+            return if self.empty_listing && request.sub_command == 0x02 {
+                vec![0x00]
+            } else {
+                vec![0x2e] // CTAP2_ERR_NO_CREDENTIALS
+            };
+        }
         let mut reply = vec![0x00];
         let mut e = Encoder::new(&mut reply);
         match request.sub_command {
+            // deleteCredential: {2: {"id": credentialId, "type": ...}}
+            0x06 => {
+                let Some(id) = descriptor_id(&request.params) else {
+                    return vec![0x12]; // CTAP2_ERR_INVALID_CBOR
+                };
+                if id != self.key_handle {
+                    return vec![0x2e]; // CTAP2_ERR_NO_CREDENTIALS
+                }
+                self.credential_gone = true;
+            }
             // enumerateRPsBegin: {3: rp, 4: rpIDHash, 5: totalRPs}
             0x02 => {
                 e.map(3)
@@ -507,12 +645,37 @@ impl FakeFido {
         reply
     }
 
+    /// `authenticatorReset`: after a touch, forget the PIN and the
+    /// credential.
+    fn reset(&mut self, cmd: u8) {
+        if self.require_touch {
+            self.push_message(self.cid, CTAPHID_KEEPALIVE, &[0x02]);
+        }
+        if self.refuse_reset {
+            self.push_message(self.cid, cmd, &[super::ctap::NOT_ALLOWED]);
+            return;
+        }
+        self.resets += 1;
+        self.credential_gone = true;
+        if let Some(state) = &mut self.pin {
+            state.pin = None;
+            state.retries = PIN_RETRIES;
+            state.wrong_in_a_row = 0;
+            state.token = None;
+            state.key_agreement = SecretKey::random(&mut OsRng);
+        }
+        self.push_message(self.cid, cmd, &[0x00]);
+    }
+
     fn get_assertion(&mut self, cmd: u8, params: &[u8]) {
         let Some(request) = parse_request(params) else {
             self.push_message(self.cid, cmd, &[0x12]); // CTAP2_ERR_INVALID_CBOR
             return;
         };
-        if request.rp_id != self.application || !request.key_handles.contains(&self.key_handle) {
+        if self.credential_gone
+            || request.rp_id != self.application
+            || !request.key_handles.contains(&self.key_handle)
+        {
             self.push_message(self.cid, cmd, &[0x2e]); // CTAP2_ERR_NO_CREDENTIALS
             return;
         }
@@ -658,6 +821,8 @@ struct ClientPinRequest {
     protocol: u8,
     sub_command: u8,
     key_agreement: Option<p256::PublicKey>,
+    pin_uv_auth_param: Option<Vec<u8>>,
+    new_pin_enc: Option<Vec<u8>>,
     pin_hash_enc: Option<Vec<u8>>,
 }
 
@@ -666,12 +831,16 @@ fn parse_client_pin(message: &[u8]) -> Option<ClientPinRequest> {
     let mut protocol = None;
     let mut sub_command = None;
     let mut key_agreement = None;
+    let mut pin_uv_auth_param = None;
+    let mut new_pin_enc = None;
     let mut pin_hash_enc = None;
     for _ in 0..d.map().ok()?? {
         match d.u8().ok()? {
             1 => protocol = Some(d.u8().ok()?),
             2 => sub_command = Some(d.u8().ok()?),
             3 => key_agreement = Some(pin::decode_cose_key(&mut d).ok()?),
+            4 => pin_uv_auth_param = Some(d.bytes().ok()?.to_vec()),
+            5 => new_pin_enc = Some(d.bytes().ok()?.to_vec()),
             6 => pin_hash_enc = Some(d.bytes().ok()?.to_vec()),
             _ => d.skip().ok()?,
         }
@@ -680,8 +849,99 @@ fn parse_client_pin(message: &[u8]) -> Option<ClientPinRequest> {
         protocol: protocol?,
         sub_command: sub_command?,
         key_agreement,
+        pin_uv_auth_param,
+        new_pin_enc,
         pin_hash_enc,
     })
+}
+
+/// The credential ID in deleteCredential's `subCommandParams`,
+/// `{2: {"id": credentialId, "type": "public-key"}}`.
+fn descriptor_id(params: &[u8]) -> Option<Vec<u8>> {
+    let mut d = Decoder::new(params);
+    if d.map().ok()?? != 1 || d.u8().ok()? != 2 {
+        return None;
+    }
+    let mut id = None;
+    for _ in 0..d.map().ok()?? {
+        match d.str().ok()? {
+            "id" => id = Some(d.bytes().ok()?.to_vec()),
+            _ => d.skip().ok()?,
+        }
+    }
+    id
+}
+
+/// `setPIN` and `changePIN` (CTAP 2.1 §6.5.5.5 and §6.5.5.6): check
+/// `pinUvAuthParam` over `newPinEnc` (and `pinHashEnc`), then the current
+/// PIN for a change, then the new PIN's length, and store it.
+fn new_pin(state: &mut PinState, protocol: PinProtocol, request: &ClientPinRequest) -> Vec<u8> {
+    let changing = request.sub_command == CHANGE_PIN;
+    match (&state.pin, changing) {
+        (Some(_), false) => return vec![0x33], // CTAP2_ERR_PIN_AUTH_INVALID
+        (None, true) => return vec![0x35],     // CTAP2_ERR_PIN_NOT_SET
+        _ => {}
+    }
+    let (Some(platform), Some(param), Some(new_pin_enc)) = (
+        request.key_agreement,
+        &request.pin_uv_auth_param,
+        &request.new_pin_enc,
+    ) else {
+        return vec![0x14]; // CTAP2_ERR_MISSING_PARAMETER
+    };
+    if changing && request.pin_hash_enc.is_none() {
+        return vec![0x14];
+    }
+    if changing && state.retries == 0 {
+        return vec![0x32]; // CTAP2_ERR_PIN_BLOCKED
+    }
+    if changing && state.wrong_in_a_row >= WRONG_PINS_BEFORE_REPLUG {
+        return vec![0x34]; // CTAP2_ERR_PIN_AUTH_BLOCKED
+    }
+    let secret = pin::shared_secret(protocol, &state.key_agreement, &platform);
+    state.key_agreement = SecretKey::random(&mut OsRng);
+    let mut message = new_pin_enc.clone();
+    if let Some(pin_hash_enc) = &request.pin_hash_enc {
+        message.extend_from_slice(pin_hash_enc);
+    }
+    if protocol.authenticate(&secret, &message) != *param {
+        return vec![0x33]; // CTAP2_ERR_PIN_AUTH_INVALID
+    }
+    if let (Some(current), Some(pin_hash_enc)) = (&state.pin, &request.pin_hash_enc) {
+        let expected = &Sha256::digest(current.as_bytes())[..16];
+        let matches = protocol
+            .decrypt(&secret, pin_hash_enc)
+            .is_ok_and(|given| given.as_slice() == expected);
+        if !matches {
+            state.retries -= 1;
+            state.wrong_in_a_row += 1;
+            return if state.retries == 0 {
+                vec![0x32]
+            } else if state.wrong_in_a_row >= WRONG_PINS_BEFORE_REPLUG {
+                vec![0x34]
+            } else {
+                vec![0x31] // CTAP2_ERR_PIN_INVALID
+            };
+        }
+    }
+    let Ok(padded) = protocol.decrypt(&secret, new_pin_enc) else {
+        return vec![0x02]; // CTAP1_ERR_INVALID_PARAMETER
+    };
+    if padded.len() < pin::PADDED_PIN_LEN {
+        return vec![0x02];
+    }
+    let len = padded.iter().position(|&b| b == 0).unwrap_or(padded.len());
+    let Ok(new) = std::str::from_utf8(&padded[..len]) else {
+        return vec![0x02];
+    };
+    if !pin::pin_length_ok(new) || padded[len..].iter().any(|&b| b != 0) {
+        return vec![0x37]; // CTAP2_ERR_PIN_POLICY_VIOLATION
+    }
+    state.pin = Some(new.to_owned());
+    state.retries = PIN_RETRIES;
+    state.wrong_in_a_row = 0;
+    state.token = None;
+    vec![0x00]
 }
 
 /// Decode a getAssertion request: `rpId` (1), `clientDataHash` (2), the

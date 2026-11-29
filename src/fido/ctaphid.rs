@@ -25,12 +25,28 @@ pub const MAX_MESSAGE: usize = INIT_DATA + 128 * CONT_DATA;
 /// continuation packet carries a sequence number there instead.
 const TYPE_INIT: u8 = 0x80;
 
+/// `CTAPHID_PING` (CTAP 2.1 §11.2.9.1.4): the device echoes the message.
+pub const CTAPHID_PING: u8 = TYPE_INIT | 0x01;
 pub const CTAPHID_MSG: u8 = TYPE_INIT | 0x03;
 pub const CTAPHID_INIT: u8 = TYPE_INIT | 0x06;
+/// `CTAPHID_WINK` (CTAP 2.1 §11.2.9.2.1): the device shows that it is
+/// there, if its `CTAPHID_INIT` reply sets [`CAPABILITY_WINK`].
+pub const CTAPHID_WINK: u8 = TYPE_INIT | 0x08;
 pub const CTAPHID_CBOR: u8 = TYPE_INIT | 0x10;
 pub const CTAPHID_CANCEL: u8 = TYPE_INIT | 0x11;
 pub const CTAPHID_KEEPALIVE: u8 = TYPE_INIT | 0x3B;
 pub const CTAPHID_ERROR: u8 = TYPE_INIT | 0x3F;
+/// A vendor command (CTAP 2.1 §11.2.9.3 leaves 0x40 to 0x7F to vendors):
+/// SoloKeys firmware, and the OnlyKey's FIDO code derived from it, answer
+/// it with as many random bytes as the one-byte request asks for.
+pub const CTAPHID_GETRNG: u8 = TYPE_INIT | 0x60;
+
+/// The `CTAPHID_INIT` capability flag saying the device implements
+/// `CTAPHID_WINK` (CTAP 2.1 §11.2.9.1.3).
+pub const CAPABILITY_WINK: u8 = 0x01;
+
+/// `CTAPHID_ERROR` code for a command the device does not know.
+pub const ERR_INVALID_CMD: u8 = 0x01;
 
 /// `KEEPALIVE` status: the authenticator is waiting for a touch.
 const STATUS_UPNEEDED: u8 = 0x02;
@@ -53,6 +69,8 @@ const TOUCH_TIMEOUT: Duration = Duration::from_secs(30);
 pub struct CtapHid<T: HidTransport> {
     transport: T,
     cid: u32,
+    /// The capability flags of the last `CTAPHID_INIT` reply.
+    capabilities: u8,
     touch_timeout: Duration,
 }
 
@@ -62,6 +80,7 @@ impl<T: HidTransport> CtapHid<T> {
         CtapHid {
             transport,
             cid: CID_BROADCAST,
+            capabilities: 0,
             touch_timeout: TOUCH_TIMEOUT,
         }
     }
@@ -118,7 +137,66 @@ impl<T: HidTransport> CtapHid<T> {
             ));
         }
         self.cid = cid;
+        // nonce (8), channel (4), protocol, major, minor, build, then the
+        // capability flags.
+        self.capabilities = reply[16];
         Ok(())
+    }
+
+    /// The capability flags the device gave in its `CTAPHID_INIT` reply,
+    /// allocating a channel first if there is none.
+    pub fn capabilities(&mut self) -> Result<u8, FidoError> {
+        if self.cid == CID_BROADCAST {
+            self.init()?;
+        }
+        Ok(self.capabilities)
+    }
+
+    /// Send `data` with `CTAPHID_PING` and check that it comes back
+    /// unchanged; returns how long the round trip took, not counting the
+    /// channel allocation.
+    pub fn ping(&mut self, data: &[u8]) -> Result<Duration, FidoError> {
+        if self.cid == CID_BROADCAST {
+            self.init()?;
+        }
+        let started = Instant::now();
+        let echo = self.transact(CTAPHID_PING, data, &|| {})?;
+        let elapsed = started.elapsed();
+        if echo != data {
+            return Err(FidoError::Protocol("the ping came back changed"));
+        }
+        Ok(elapsed)
+    }
+
+    /// Ask the device to wink, typically by flashing its light, with
+    /// `CTAPHID_WINK`. A device whose `CTAPHID_INIT` reply does not offer
+    /// it gets nothing and the call fails with [`FidoError::Unsupported`].
+    pub fn wink(&mut self) -> Result<(), FidoError> {
+        if self.capabilities()? & CAPABILITY_WINK == 0 {
+            return Err(FidoError::Unsupported);
+        }
+        self.transact(CTAPHID_WINK, &[], &|| {})?;
+        Ok(())
+    }
+
+    /// `count` (1 to 255) random bytes from the device's generator, with
+    /// the vendor command [`CTAPHID_GETRNG`]. A device without it answers
+    /// `CTAPHID_ERROR` `ERR_INVALID_CMD`, [`FidoError::Unsupported`] here.
+    pub fn random_bytes(&mut self, count: u8) -> Result<Vec<u8>, FidoError> {
+        if count == 0 {
+            // The firmware reads 0 as "57 bytes".
+            return Ok(Vec::new());
+        }
+        let bytes = match self.transact(CTAPHID_GETRNG, &[count], &|| {}) {
+            Err(FidoError::Hid(ERR_INVALID_CMD)) => return Err(FidoError::Unsupported),
+            result => result?,
+        };
+        if bytes.len() != usize::from(count) {
+            return Err(FidoError::Protocol(
+                "wrong number of random bytes from the security key",
+            ));
+        }
+        Ok(bytes)
     }
 
     /// Send one message and wait for its reply. `on_presence` is called once
@@ -539,5 +617,52 @@ mod tests {
         assert!(matches!(result, Err(FidoError::Timeout)), "{result:?}");
         assert_eq!(prompts.get(), 1);
         hid.into_transport().assert_done();
+    }
+
+    use crate::fido::fake::FakeFido;
+
+    fn fake() -> FakeFido {
+        FakeFido::new(&[0x42; 32], "ssh:", &[1], 0x01)
+    }
+
+    /// A ping comes back unchanged, however many packets it takes.
+    #[test]
+    fn pings_are_echoed() {
+        let mut hid = CtapHid::new(fake());
+        for len in [0, 4, 57, 58, 300] {
+            let data: Vec<u8> = (0..len).map(|i| i as u8).collect();
+            hid.ping(&data).unwrap();
+        }
+    }
+
+    /// The command bytes are the specification's.
+    #[test]
+    fn upkeep_command_bytes() {
+        assert_eq!(CTAPHID_PING, 0x81);
+        assert_eq!(CTAPHID_WINK, 0x88);
+        assert_eq!(CTAPHID_GETRNG, 0xE0);
+    }
+
+    #[test]
+    fn winks_only_when_offered() {
+        let mut hid = CtapHid::new(fake());
+        hid.wink().unwrap();
+        assert_eq!(hid.transport().winks(), 1);
+        let mut hid = CtapHid::new(fake().without_wink());
+        assert!(matches!(hid.wink(), Err(FidoError::Unsupported)));
+        assert_eq!(hid.transport().winks(), 0);
+    }
+
+    #[test]
+    fn random_bytes_come_in_the_number_asked() {
+        let mut hid = CtapHid::new(fake());
+        for count in [1, 57, 58, 255] {
+            assert_eq!(hid.random_bytes(count).unwrap().len(), usize::from(count));
+        }
+        assert!(hid.random_bytes(0).unwrap().is_empty());
+        let a = hid.random_bytes(32).unwrap();
+        assert_ne!(a, hid.random_bytes(32).unwrap());
+        let mut hid = CtapHid::new(fake().without_rng());
+        assert!(matches!(hid.random_bytes(8), Err(FidoError::Unsupported)));
     }
 }

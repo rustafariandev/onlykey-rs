@@ -361,6 +361,21 @@ impl HidapiTransport {
         Ok(opened)
     }
 
+    /// Open the FIDO interface at exactly `path`, as [`list_devices`] gives
+    /// it; [`TransportError::NoDevice`] when none is there.
+    pub fn open_fido_at(path: &str) -> Result<Self, TransportError> {
+        let api = Self::refreshed_api()?;
+        let candidates = Self::candidates(&api, |info| {
+            info.usage_page() == FIDO_USAGE_PAGE
+                && info.usage() == FIDO_USAGE
+                && info.path().to_string_lossy() == path
+        });
+        let Some(info) = candidates.first() else {
+            return Err(TransportError::NoDevice);
+        };
+        Self::open_info(&api, info, "FIDO security key")
+    }
+
     /// Open the first enumerated interface matching `filter`.
     fn open_with(
         label: &str,

@@ -1,4 +1,5 @@
-//! The CTAP2 `authenticatorGetAssertion` command (0x02).
+//! The CTAP2 `authenticatorGetAssertion` command (0x02), and
+//! `authenticatorReset` (0x07).
 //!
 //! The assertion signature covers `authenticatorData || clientDataHash`, and
 //! `authenticatorData` is `SHA256(rpId) || flags || signCount || extensions`.
@@ -15,6 +16,33 @@ use minicbor::{Decoder, Encoder};
 /// The CTAP2 command byte of `authenticatorGetAssertion`, which precedes the
 /// CBOR parameters in a `CTAPHID_CBOR` message.
 pub const AUTHENTICATOR_GET_ASSERTION: u8 = 0x02;
+
+/// The CTAP2 command byte of `authenticatorReset` (CTAP 2.1 §6.6).
+pub const AUTHENTICATOR_RESET: u8 = 0x07;
+
+/// `CTAP2_ERR_NOT_ALLOWED`, which an authenticator answers a reset with
+/// when it was plugged in too long ago (CTAP 2.1 §6.6 suggests 10 seconds).
+pub const NOT_ALLOWED: u8 = 0x30;
+
+/// Reset the authenticator to its factory state with
+/// `authenticatorReset` (CTAP 2.1 §6.6): its PIN and every credential it
+/// can sign with are gone. The request has no parameters. The
+/// authenticator waits for a touch, and `on_presence` is called once when
+/// it asks. Many also refuse, with [`FidoError::Ctap`] carrying
+/// [`NOT_ALLOWED`], unless they were plugged in just before.
+pub fn reset<T: HidTransport>(
+    hid: &mut CtapHid<T>,
+    on_presence: &dyn Fn(),
+) -> Result<(), FidoError> {
+    let reply = hid.transact(CTAPHID_CBOR, &[AUTHENTICATOR_RESET], on_presence)?;
+    let &status = reply
+        .first()
+        .ok_or(FidoError::Protocol("empty CTAP reply"))?;
+    match ctap_status(status) {
+        Some(error) => Err(error),
+        None => Ok(()),
+    }
+}
 
 /// A successful `getAssertion` reply.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -614,5 +642,36 @@ mod tests {
         let first = get_assertion(&mut hid, "ssh:", &hash, &[1, 2, 3, 4], true, &|| {}).unwrap();
         let second = get_assertion(&mut hid, "ssh:", &hash, &[1, 2, 3, 4], true, &|| {}).unwrap();
         assert_eq!(second.counter, first.counter + 1);
+    }
+
+    /// A reset asks for a touch, then forgets the PIN and the credential.
+    #[test]
+    fn a_reset_wipes_the_pin_and_credentials() {
+        let device = FakeFido::new(&[0x42; 32], "ssh:", &[1, 2, 3, 4], 0x01)
+            .with_pin("1234", 8, &[1])
+            .with_touch();
+        let mut hid = CtapHid::new(device);
+        let prompts = std::cell::Cell::new(0);
+        reset(&mut hid, &|| prompts.set(prompts.get() + 1)).unwrap();
+        assert_eq!(prompts.get(), 1);
+        assert_eq!(hid.transport().resets(), 1);
+        assert_eq!(hid.transport().current_pin(), None);
+        let gone = get_assertion(&mut hid, "ssh:", &[0; 32], &[1, 2, 3, 4], true, &|| {});
+        assert!(matches!(gone, Err(FidoError::NoCredential)), "{gone:?}");
+    }
+
+    #[test]
+    fn a_refused_reset_says_not_allowed() {
+        let device = FakeFido::new(&[0x42; 32], "ssh:", &[1, 2, 3, 4], 0x01)
+            .with_pin("1234", 8, &[1])
+            .refusing_reset();
+        let mut hid = CtapHid::new(device);
+        let result = reset(&mut hid, &|| {});
+        assert!(
+            matches!(result, Err(FidoError::Ctap(NOT_ALLOWED))),
+            "{result:?}"
+        );
+        assert_eq!(hid.transport().resets(), 0);
+        assert_eq!(hid.transport().current_pin(), Some("1234"));
     }
 }
