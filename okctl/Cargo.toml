@@ -18,6 +18,8 @@ clap_complete = "4.5"
 tracing-subscriber = { version = "0.3", features = ["env-filter"] }
 anyhow = "1"
 zeroize = "1"
+hex = "0.4"
+rand_core = { version = "0.6", features = ["getrandom"] }
 ssh-key = { version = "0.6.7", features = ["ed25519", "p256", "rsa", "encryption"] }
 
 [dev-dependencies]

@@ -40,6 +40,42 @@ okctl \- set up and manage an OnlyKey hardware token
 .I file
 .YS
 .SY okctl
+.RI [ options ]
+.B key generate
+.I slot
+.B \-\-type
+.I type
+.RB [ \-\-bits
+.IR bits ]
+.RB [ \-\-sign ]
+.RB [ \-\-decrypt ]
+.RB [ \-\-backup ]
+.RB [ \-y ]
+.YS
+.SY okctl
+.RI [ options ]
+.B key load
+.I slot
+.B \-\-type
+.I type
+.RB [ \-\-sign ]
+.RB [ \-\-decrypt ]
+.RB [ \-\-backup ]
+.RB [ \-y ]
+.I file
+.YS
+.SY okctl
+.RI [ options ]
+.B key wipe
+.I slot
+.RB [ \-y ]
+.YS
+.SY okctl
+.RI [ options ]
+.B key label
+.I slot text
+.YS
+.SY okctl
 .B completions
 .I shell
 .YS
@@ -300,6 +336,125 @@ the new one, so keep
 .I file
 (or another backup) if you will need the key again.
 .TP
+.BI "key generate " slot " \-\-type " type
+Have the token generate a key in the ECC slot
+.I slot
+.RB ( ECC1
+to
+.BR ECC16 );
+the private key never leaves it.
+.I type
+is
+.BR ed25519 ,
+.BR nistp256 ,
+.BR secp256k1 ,
+.B ml\-kem\-768
+or
+.B x\-wing
+(the last two with firmware 3.1.0 or later).
+An ECC key needs one or more of
+.B \-\-sign
+(which okagent needs),
+.B \-\-decrypt
+and
+.BR \-\-backup ,
+which makes it the key that encrypts the token's backups.
+An ML-KEM or X-Wing key only decrypts and takes none of them; okctl prints
+its public key in hex on standard output.
+The token cannot report an ECC key's public key in config mode, so
+.B key list \-p
+shows it once the token has left config mode.
+The token cannot generate RSA keys, so for
+.B \-\-type rsa
+okctl generates one on this computer, RSA-2048 or, with
+.BR "\-\-bits 4096" ,
+RSA-4096, writes it into the RSA slot
+.I slot
+.RB ( RSA1
+to
+.BR RSA4 )
+as
+.B key import
+would, and prints its public key in
+.I authorized_keys
+form on standard output.
+okctl keeps no copy of the private key, so like a key the token generates it
+cannot be backed up except through the token's own backup.
+Neither the token nor okctl generates HMAC keys.
+.TP
+.BI "key load " "slot " \-\-type " type file"
+Write a private key into
+.IR slot :
+an ECC slot for
+.BR ed25519 ,
+.BR nistp256 ,
+.BR secp256k1 ,
+.B ml\-kem\-768
+or
+.B x\-wing
+keys,
+.B RSA1
+to
+.B RSA4
+for
+.BR rsa ,
+and
+.B HMAC1
+or
+.B HMAC2
+for
+.BR hmac .
+.I file
+(or
+.B \-
+for standard input) holds the key in hex, whitespace ignored: 32 bytes for an
+ECC key (an Ed25519 seed or a scalar) and for the seed of an ML-KEM or X-Wing
+key, the primes p || q for RSA (256 bytes for RSA-2048, 512 for RSA-4096), and
+up to 32 bytes for HMAC.
+The key is never taken on the command line, where other users could see it.
+ECC and RSA keys take
+.BR \-\-sign ,
+.B \-\-decrypt
+and
+.B \-\-backup
+as for
+.BR "key generate" .
+An OpenSSH key file goes in with
+.B key import
+instead.
+Firmware 3.1.0 and later take HMAC keys only the way the OnlyKey app writes
+them, as YubiKey-style configuration, so okctl refuses an HMAC load on such
+firmware.
+.TP
+.BI "key wipe " slot
+Erase the key in
+.IR slot ,
+then clear the slot's label.
+The label is cleared only after the token has wiped the key, so a refused
+wipe leaves the key labelled.
+.TP
+.BI "key label " "slot text"
+Set the label of an RSA or ECC slot, at most 16 bytes, as
+.B key list
+shows it;
+.B \(dq\(dq
+clears it.
+This works outside config mode too.
+.IP
+.BR "key generate" ,
+.B key load
+and
+.B key wipe
+need config mode, like
+.BR "key import" .
+The slot is not checked first: whatever key it holds is replaced or erased,
+and cannot be recovered.
+okctl warns and goes ahead only if you answer
+.BR y ;
+.B \-y
+.RB ( \-\-yes )
+skips the question.
+.TP
 .BI "completions " shell
 Print a completion script for
 .IR shell :
@@ -342,6 +497,13 @@ show each key's SHA256 fingerprint.
 For
 .BR "key list" :
 show each key's public key.
+.TP
+.B \-\-sign\fR, \fB\-\-decrypt\fR, \fB\-\-backup
+For
+.B key generate
+and
+.BR "key load" :
+what an ECC or RSA key may be used for.
 .SH ENVIRONMENT
 .TP
 .B OKCTL_LOG

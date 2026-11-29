@@ -8,7 +8,8 @@ Commands move one at a time, each in its own commit with its tests.
 Done so far: `okctl backup restore` (from `okagent restore`),
 `okctl key import` (from `okagent import`), `okctl status` (from
 `okagent status`), `okctl key list` (from `okagent slots`) and
-`okctl slot list` and `okctl config set`.
+`okctl slot list`, `okctl config set` and `okctl key generate / load /
+wipe / label`.
 
 ## The command map
 
@@ -27,10 +28,10 @@ Only the command line is missing. These can move in any order.
 | `setslot SLOT FIELD VALUE` | `okctl slot set SLOT --label/--url/--username/--password/--totp/--delay1..3/--after-username/...` | `set_slot_field`, `SlotField` |
 | `wipeslot SLOT` | `okctl slot wipe SLOT` | `wipe_slot` |
 | `getkeylabels` | `okctl key list` (done, from `okagent slots`) | `key_labels`, `stored_public_key` |
-| `setkey` (hex key), `loadkey` (key file) | `okctl key load SLOT --type TYPE [--usage ...] FILE` | `set_ecc_key`, `set_rsa_key`, `set_kem_key`, `set_hmac_key` |
-| `genkey` | `okctl key generate SLOT --type TYPE [--usage ...]` | `generate_ecc_key`, `generate_kem_key` |
-| `wipekey SLOT` | `okctl key wipe SLOT` | `wipe_key` |
-| `setkey ... label` | `okctl key label SLOT TEXT` | `set_key_label` |
+| `setkey` (hex key) | `okctl key load SLOT --type TYPE [--sign ...] FILE` (done) | `set_ecc_key`, `set_rsa_key`, `set_kem_key`, `set_hmac_key` |
+| `genkey` | `okctl key generate SLOT --type TYPE [--sign ...]` (done; RSA keys, which `genkey` cannot make, are generated on the host and loaded) | `generate_ecc_key`, `generate_kem_key` |
+| `wipekey SLOT` | `okctl key wipe SLOT` (done) | `wipe_key` |
+| `setkey ... label` | `okctl key label SLOT TEXT` (done) | `set_key_label` |
 | `idletimeout`, `wipemode`, `keytypespeed`, `ledbrightness`, `keylayout`, `lockbutton`, `hmackeymode`, `sysadminmode`, `touchsense`, `backupkeymode` | `okctl config set NAME VALUE` (done) | `apply_setting`, `Setting` |
 | `touchsense` (challenge modes for PGP, SSH, web derive) | `okctl config set derived-input / stored-input / web-derive-input` (done) | `Setting::DerivedKeyInput`, `StoredKeyInput`, `WebDeriveInput` |
 | `backuppassphrase` | `okctl backup passphrase` | `set_backup_passphrase` |
@@ -47,6 +48,14 @@ Only the command line is missing. These can move in any order.
 | `wink`, `ping`, `rng` | `okctl fido wink / ping`, `okctl rng` | CTAPHID WINK and PING, and the OnlyKey RNG request |
 | `credential` (list, delete) | `okctl fido credential list / delete` | `credman::enumerate` exists; deleting does not |
 | `set-pin`, `change-pin` | `okctl fido pin set / change` | CTAP2 clientPin setPIN and changePIN (`pin.rs` already does key agreement) |
+
+Also for Phase 2, found while moving `key load`:
+
+| onlykey-cli | okctl | Missing |
+| --- | --- | --- |
+| `setkey HMAC1 h ...` on firmware 3.1.0 | `okctl key load HMAC1 --type hmac` | 3.1.0 refuses HMAC keys over OKSETPRIV ("reserved slot"); it takes them only as YubiKey-style frames on the keyboard interface, as the OnlyKey app sends them |
+| `setkey ECCn c ...` | `okctl key load --type curve25519` | `EccKeyType` has no Curve25519 (type 4), and `key list` would need to tell it from Ed25519 |
+| `loadkey FILE` (OpenPGP) | `okctl key load --pgp FILE` | parsing OpenPGP private keys; onlykey-cli uses a Node.js bridge |
 
 ### Phase 3: new protocol work, more risk
 
@@ -80,7 +89,7 @@ Only the command line is missing. These can move in any order.
 ## Order
 
 1. Done: `okctl status`, `slot list`, `key list`.
-2. `config set` (done); next `key generate / load / wipe / label`, `slot set / wipe`.
+2. `config set` and `key generate / load / wipe / label` (done); next `slot set / wipe`.
 3. `pin set`, `backup passphrase`, `backup verify`.
 4. Phase 2, then Phase 3 only on request.
 

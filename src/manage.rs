@@ -914,7 +914,9 @@ impl<T: HidTransport> OnlyKey<T> {
     }
 
     /// Store an HMAC-SHA1 challenge-response key (usually 20 bytes) in
-    /// `slot`. Needs config mode.
+    /// `slot`. Needs config mode. Firmware 3.1.0 and later refuse this with
+    /// "Error cannot set key in reserved slot (117-132)": they take HMAC keys
+    /// only as YubiKey-style configuration on the keyboard interface.
     pub fn set_hmac_key(&mut self, slot: HmacSlot, secret: &[u8]) -> Result<String, DeviceError> {
         if secret.is_empty() {
             return Err(ManageError::EmptyKey.into());

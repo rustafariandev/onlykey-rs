@@ -1,4 +1,6 @@
-//! `okctl key`: the keys in the OnlyKey's RSA and ECC slots.
+//! `okctl key`: the keys in the OnlyKey's RSA, ECC and HMAC slots.
+
+mod write;
 
 use anyhow::{Context, Result, anyhow, bail};
 use clap::{Args, Subcommand};
@@ -22,6 +24,16 @@ pub enum KeyCmd {
     /// the OnlyKey's RSA or ECC slots, for signing. Put the token in config
     /// mode first. Any key already in the slot is replaced.
     Import(ImportArgs),
+    /// Have the OnlyKey generate a key in an ECC slot; the private key never
+    /// leaves it. Needs config mode. Any key already in the slot is replaced.
+    Generate(write::GenerateArgs),
+    /// Write a private key given in hex into an ECC, RSA or HMAC slot. Needs
+    /// config mode. Any key already in the slot is replaced.
+    Load(write::LoadArgs),
+    /// Erase the key in a slot, and its label. Needs config mode.
+    Wipe(write::WipeArgs),
+    /// Set or clear the label of an RSA or ECC slot, as `key list` shows it.
+    Label(write::LabelArgs),
 }
 
 #[derive(Debug, Args)]
@@ -69,6 +81,10 @@ pub fn run(cmd: KeyCmd) -> Result<ExitCode> {
     match cmd {
         KeyCmd::List(args) => list(&args),
         KeyCmd::Import(args) => import(&args),
+        KeyCmd::Generate(args) => write::generate(&args),
+        KeyCmd::Load(args) => write::load(&args),
+        KeyCmd::Wipe(args) => write::wipe(&args),
+        KeyCmd::Label(args) => write::label(&args),
     }
 }
 

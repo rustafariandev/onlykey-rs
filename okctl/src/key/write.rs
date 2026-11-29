@@ -1,0 +1,816 @@
+//! `okctl key generate / load / wipe / label`: changing what a key slot
+//! holds. Writing and wiping keys needs config mode; the token refuses
+//! outside it, and okctl reports that.
+
+use anyhow::{Context, Result, anyhow, bail};
+use clap::{Args, ValueEnum};
+use onlykey_agent::decrypt::KemKind;
+use onlykey_agent::manage::{EccKeyType, KeySlot, KeyUsage, MAX_HMAC_KEY_LEN};
+use onlykey_agent::ssh_key::PrivateKey;
+use onlykey_agent::ssh_key::private::{KeypairData, RsaKeypair};
+use onlykey_agent::{HidTransport, OnlyKey, RsaSlot, Slot, Timeouts};
+use std::io::Read;
+use std::path::{Path, PathBuf};
+use std::process::ExitCode;
+use zeroize::Zeroizing;
+
+/// The kinds of key `generate` and `load` write.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
+pub enum KeyType {
+    /// Ed25519 for signing; the same key is X25519 for decryption. ECC slot.
+    Ed25519,
+    /// NIST P-256. ECC slot.
+    Nistp256,
+    /// secp256k1. ECC slot.
+    Secp256k1,
+    /// ML-KEM-768, for decryption only. ECC slot; firmware 3.1.0 or later.
+    #[value(name = "ml-kem-768")]
+    MlKem768,
+    /// X-Wing (ML-KEM-768 with X25519), for decryption only. ECC slot;
+    /// firmware 3.1.0 or later.
+    XWing,
+    /// RSA-2048 or RSA-4096. RSA slot. The token cannot make RSA keys, so
+    /// `generate` makes one on this computer and loads it.
+    Rsa,
+    /// HMAC-SHA1 challenge-response. HMAC1 or HMAC2; `load` only.
+    Hmac,
+}
+
+impl KeyType {
+    fn kem(self) -> Option<KemKind> {
+        match self {
+            KeyType::MlKem768 => Some(KemKind::MlKem768),
+            KeyType::XWing => Some(KemKind::XWing),
+            _ => None,
+        }
+    }
+
+    fn ecc(self) -> Option<EccKeyType> {
+        match self {
+            KeyType::Ed25519 => Some(EccKeyType::Ed25519),
+            KeyType::Nistp256 => Some(EccKeyType::NistP256),
+            KeyType::Secp256k1 => Some(EccKeyType::Secp256k1),
+            _ => None,
+        }
+    }
+
+    fn name(self) -> String {
+        self.to_possible_value()
+            .map(|v| v.get_name().to_owned())
+            .unwrap_or_default()
+    }
+}
+
+/// What a written ECC or RSA key may be used for.
+#[derive(Debug, Args, Clone, Copy, Default)]
+pub struct UsageArgs {
+    /// The key signs (needed for okagent).
+    #[arg(long)]
+    pub sign: bool,
+    /// The key decrypts.
+    #[arg(long)]
+    pub decrypt: bool,
+    /// The key is the backup key, which encrypts the token's backups and
+    /// decrypts them on restore. Only one key can be.
+    #[arg(long)]
+    pub backup: bool,
+}
+
+impl UsageArgs {
+    fn any(self) -> bool {
+        self.sign || self.decrypt || self.backup
+    }
+
+    fn usage(self) -> KeyUsage {
+        let mut usage = KeyUsage::NONE;
+        if self.sign {
+            usage = usage | KeyUsage::SIGN;
+        }
+        if self.decrypt {
+            usage = usage | KeyUsage::DECRYPT;
+        }
+        if self.backup {
+            usage = usage | KeyUsage::BACKUP;
+        }
+        usage
+    }
+
+    /// The usage for a key of `kind`: ECC and RSA keys need one, and the
+    /// others take none.
+    fn for_kind(self, kind: KeyType) -> Result<KeyUsage> {
+        match kind {
+            KeyType::Ed25519 | KeyType::Nistp256 | KeyType::Secp256k1 | KeyType::Rsa => {
+                if !self.any() {
+                    bail!(
+                        "say what the {} key is for: --sign, --decrypt or --backup (one or more)",
+                        kind.name()
+                    );
+                }
+                Ok(self.usage())
+            }
+            KeyType::MlKem768 | KeyType::XWing | KeyType::Hmac => {
+                if self.any() {
+                    bail!(
+                        "{} keys take no --sign, --decrypt or --backup: {}",
+                        kind.name(),
+                        if kind == KeyType::Hmac {
+                            "they answer HMAC challenges"
+                        } else {
+                            "they only decrypt"
+                        }
+                    );
+                }
+                Ok(KeyUsage::NONE)
+            }
+        }
+    }
+}
+
+#[derive(Debug, Args)]
+pub struct GenerateArgs {
+    /// Slot to generate the key in: ECC1 to ECC16, or RSA1 to RSA4 for an
+    /// RSA key. Any key already there is replaced; the slot is not checked
+    /// first.
+    #[arg(value_name = "SLOT")]
+    pub slot: Slot,
+
+    /// Kind of key: ed25519, nistp256, secp256k1, ml-kem-768 or x-wing,
+    /// which the token generates, or rsa, which okctl generates.
+    #[arg(long = "type", value_enum, value_name = "TYPE")]
+    pub kind: KeyType,
+
+    /// Size of an RSA key: 2048 (the default) or 4096.
+    #[arg(long, value_name = "BITS")]
+    pub bits: Option<usize>,
+
+    #[command(flatten)]
+    pub usage: UsageArgs,
+
+    /// Write without asking for confirmation.
+    #[arg(short, long)]
+    pub yes: bool,
+}
+
+#[derive(Debug, Args)]
+pub struct LoadArgs {
+    /// Slot to write the key into: ECC1 to ECC16, RSA1 to RSA4, or HMAC1 and
+    /// HMAC2. Any key already there is replaced; the slot is not checked
+    /// first.
+    #[arg(value_name = "SLOT")]
+    pub slot: KeySlot,
+
+    /// Kind of key, which must suit the slot.
+    #[arg(long = "type", value_enum, value_name = "TYPE")]
+    pub kind: KeyType,
+
+    #[command(flatten)]
+    pub usage: UsageArgs,
+
+    /// File holding the private key as hex (whitespace ignored), or `-` for
+    /// standard input: 32 bytes for an ECC key (an Ed25519 seed or a scalar)
+    /// or the seed of an ML-KEM or X-Wing key, the primes p || q for RSA
+    /// (256 bytes for RSA-2048, 512 for RSA-4096), and up to 32 bytes for
+    /// HMAC. An OpenSSH key file goes in with `okctl key import` instead.
+    #[arg(value_name = "FILE")]
+    pub file: PathBuf,
+
+    /// Write without asking for confirmation.
+    #[arg(short, long)]
+    pub yes: bool,
+}
+
+#[derive(Debug, Args)]
+pub struct WipeArgs {
+    /// Slot whose key to erase: ECC1 to ECC16, RSA1 to RSA4, HMAC1 or HMAC2.
+    #[arg(value_name = "SLOT")]
+    pub slot: KeySlot,
+
+    /// Wipe without asking for confirmation.
+    #[arg(short, long)]
+    pub yes: bool,
+}
+
+#[derive(Debug, Args)]
+pub struct LabelArgs {
+    /// Slot to label: ECC1 to ECC16 or RSA1 to RSA4.
+    #[arg(value_name = "SLOT")]
+    pub slot: Slot,
+
+    /// The label, at most 16 bytes; an empty one ("") clears it.
+    #[arg(value_name = "TEXT")]
+    pub label: String,
+}
+
+pub fn generate(args: &GenerateArgs) -> Result<ExitCode> {
+    if args.kind == KeyType::Hmac {
+        bail!("the OnlyKey cannot generate HMAC keys; make one elsewhere and `okctl key load` it");
+    }
+    if args.bits.is_some() && args.kind != KeyType::Rsa {
+        bail!("--bits is for RSA keys only");
+    }
+    if let Some(bits) = args.bits
+        && bits != 2048
+        && bits != 4096
+    {
+        bail!("the OnlyKey takes RSA-2048 and RSA-4096 keys, not RSA-{bits}");
+    }
+    let usage = args.usage.for_kind(args.kind)?;
+    match (args.slot, args.kind) {
+        (Slot::Rsa(rsa), KeyType::Rsa) => {
+            generate_rsa(rsa, args.bits.unwrap_or(2048), usage, args.yes)
+        }
+        (Slot::Ecc(ecc), kind) if kind != KeyType::Rsa => {
+            generate_on_token(ecc, kind, usage, args.yes)
+        }
+        (slot, kind) => {
+            let wants = if kind == KeyType::Rsa {
+                "RSA1 to RSA4"
+            } else {
+                "ECC1 to ECC16"
+            };
+            bail!(
+                "{slot} cannot hold {} keys; they go in {wants}",
+                kind.name()
+            )
+        }
+    }
+}
+
+fn generate_on_token(
+    slot: onlykey_agent::EccSlot,
+    kind: KeyType,
+    usage: KeyUsage,
+    yes: bool,
+) -> Result<ExitCode> {
+    confirm_replace(KeySlot::Ecc(slot), yes)?;
+    let mut device = OnlyKey::open_with_timeouts(Timeouts::default())?;
+    match generate_into(&mut device, slot, kind, usage)? {
+        Generated::Ecc(reply) => {
+            println!("{reply}");
+            eprintln!(
+                "okctl: the private key never leaves the OnlyKey; once it is out of config mode, \
+                 `okctl key list -p {slot}` shows the public key"
+            );
+        }
+        Generated::Kem(public) => {
+            eprintln!(
+                "okctl: generated {} key in {slot}; its public key ({} bytes, hex):",
+                kind.name(),
+                public.len()
+            );
+            println!("{}", hex::encode(public));
+        }
+    }
+    Ok(ExitCode::SUCCESS)
+}
+
+/// Make an RSA key on this computer, load it into `slot`, and print its
+/// public key. okctl keeps no copy of the private key.
+fn generate_rsa(slot: RsaSlot, bits: usize, usage: KeyUsage, yes: bool) -> Result<ExitCode> {
+    confirm_replace(KeySlot::Rsa(slot), yes)?;
+    eprintln!(
+        "okctl: generating an RSA-{bits} key on this computer (the OnlyKey cannot make RSA keys); \
+         okctl keeps no copy once it is loaded"
+    );
+    let key = new_rsa_key(bits)?;
+    let mut device = OnlyKey::open_with_timeouts(Timeouts::default())?;
+    let reply = load_rsa_key(&mut device, slot, usage, &key)?;
+    eprintln!("okctl: {reply}; its public key:");
+    println!("{}", key.public_key().to_openssh()?);
+    Ok(ExitCode::SUCCESS)
+}
+
+fn new_rsa_key(bits: usize) -> Result<PrivateKey> {
+    let pair = RsaKeypair::random(&mut rand_core::OsRng, bits)
+        .with_context(|| format!("cannot generate an RSA-{bits} key"))?;
+    Ok(PrivateKey::new(KeypairData::Rsa(pair), "")?)
+}
+
+/// Load `key`'s primes into `slot`, as `key import` does.
+fn load_rsa_key<T: HidTransport>(
+    device: &mut OnlyKey<T>,
+    slot: RsaSlot,
+    usage: KeyUsage,
+    key: &PrivateKey,
+) -> Result<String> {
+    let super::SlotSecret::Rsa(primes) = super::slot_secret(key, Slot::Rsa(slot))? else {
+        bail!("{slot} cannot hold this key");
+    };
+    Ok(device.set_rsa_key(slot, usage, &primes)?)
+}
+
+/// What `generate` gives back: the token's reply for an ECC key, the public
+/// key for an ML-KEM or X-Wing key.
+#[derive(Debug, PartialEq, Eq)]
+enum Generated {
+    Ecc(String),
+    Kem(Vec<u8>),
+}
+
+fn generate_into<T: HidTransport>(
+    device: &mut OnlyKey<T>,
+    slot: onlykey_agent::EccSlot,
+    kind: KeyType,
+    usage: KeyUsage,
+) -> Result<Generated> {
+    if let Some(kem) = kind.kem() {
+        return Ok(Generated::Kem(device.generate_kem_key(slot, kem)?));
+    }
+    let ecc = kind
+        .ecc()
+        .ok_or_else(|| anyhow!("the OnlyKey cannot generate {} keys", kind.name()))?;
+    Ok(Generated::Ecc(device.generate_ecc_key(slot, ecc, usage)?))
+}
+
+pub fn load(args: &LoadArgs) -> Result<ExitCode> {
+    let usage = args.usage.for_kind(args.kind)?;
+    let secret = read_hex_key(&args.file)?;
+    check_load(args.slot, args.kind, &secret)?;
+    let mut device = OnlyKey::open_with_timeouts(Timeouts::default())?;
+    if let KeySlot::Hmac(_) = args.slot {
+        refuse_hmac_on_newer_firmware(device.firmware_version())?;
+    }
+    confirm_replace(args.slot, args.yes)?;
+    println!(
+        "{}",
+        load_into(&mut device, args.slot, args.kind, usage, &secret)?
+    );
+    Ok(ExitCode::SUCCESS)
+}
+
+/// Firmware 3.1.0 refuses HMAC keys over OKSETPRIV ("Error cannot set key
+/// in reserved slot"): it takes them only as YubiKey-style frames on the
+/// keyboard interface, which okctl does not send.
+fn refuse_hmac_on_newer_firmware(version: Option<&str>) -> Result<()> {
+    let newer = version
+        .and_then(onlykey_agent::protocol::firmware_version_numbers)
+        .is_some_and(|v| v >= (3, 1, 0));
+    if newer {
+        bail!(
+            "OnlyKey firmware {} takes HMAC keys only the way the OnlyKey app writes them, as \
+             YubiKey-style configuration, which okctl cannot do yet; use the OnlyKey app",
+            version.unwrap_or_default()
+        );
+    }
+    Ok(())
+}
+
+/// Refuse a key the slot cannot hold, or of the wrong length, before
+/// anything is sent.
+fn check_load(slot: KeySlot, kind: KeyType, secret: &[u8]) -> Result<()> {
+    let fits = matches!(
+        (slot, kind),
+        (
+            KeySlot::Ecc(_),
+            KeyType::Ed25519
+                | KeyType::Nistp256
+                | KeyType::Secp256k1
+                | KeyType::MlKem768
+                | KeyType::XWing
+        ) | (KeySlot::Rsa(_), KeyType::Rsa)
+            | (KeySlot::Hmac(_), KeyType::Hmac)
+    );
+    if !fits {
+        let wants = match kind {
+            KeyType::Rsa => "RSA1 to RSA4",
+            KeyType::Hmac => "HMAC1 or HMAC2",
+            _ => "ECC1 to ECC16",
+        };
+        bail!(
+            "{slot} cannot hold {} keys; they go in {wants}",
+            kind.name()
+        );
+    }
+    let len = secret.len();
+    let ok = match kind {
+        KeyType::Rsa => len == 256 || len == 512,
+        KeyType::Hmac => (1..=MAX_HMAC_KEY_LEN).contains(&len),
+        _ => len == 32,
+    };
+    if !ok {
+        let wants = match kind {
+            KeyType::Rsa => "256 bytes (RSA-2048) or 512 (RSA-4096), the primes p || q".to_owned(),
+            KeyType::Hmac => format!("1 to {MAX_HMAC_KEY_LEN} bytes"),
+            KeyType::MlKem768 | KeyType::XWing => "a 32-byte seed".to_owned(),
+            _ => "32 bytes".to_owned(),
+        };
+        bail!("the {} key is {len} bytes; it must be {wants}", kind.name());
+    }
+    Ok(())
+}
+
+fn load_into<T: HidTransport>(
+    device: &mut OnlyKey<T>,
+    slot: KeySlot,
+    kind: KeyType,
+    usage: KeyUsage,
+    secret: &[u8],
+) -> Result<String> {
+    Ok(match slot {
+        KeySlot::Ecc(ecc) => {
+            let seed: &[u8; 32] = secret.try_into().context("an ECC key is 32 bytes")?;
+            match (kind.kem(), kind.ecc()) {
+                (Some(kem), _) => device.set_kem_key(ecc, kem, seed)?,
+                (_, Some(ecc_type)) => device.set_ecc_key(ecc, ecc_type, usage, seed)?,
+                _ => bail!("{slot} cannot hold {} keys", kind.name()),
+            }
+        }
+        KeySlot::Rsa(rsa) => device.set_rsa_key(rsa, usage, secret)?,
+        KeySlot::Hmac(hmac) => device.set_hmac_key(hmac, secret)?,
+    })
+}
+
+/// The key in `path` (`-` for stdin), hex with whitespace ignored.
+fn read_hex_key(path: &Path) -> Result<Zeroizing<Vec<u8>>> {
+    let mut text = Zeroizing::new(String::new());
+    let shown = path.display();
+    if path == Path::new("-") {
+        std::io::stdin()
+            .read_to_string(&mut text)
+            .context("cannot read the key from standard input")?;
+    } else {
+        std::fs::File::open(path)
+            .and_then(|mut f| f.read_to_string(&mut text))
+            .with_context(|| format!("cannot read {shown}"))?;
+    }
+    let digits: Zeroizing<String> =
+        Zeroizing::new(text.chars().filter(|c| !c.is_whitespace()).collect());
+    if digits.is_empty() {
+        bail!("{shown} holds no key");
+    }
+    hex::decode(digits.as_bytes())
+        .map(Zeroizing::new)
+        .map_err(|_| anyhow!("{shown} is not a key in hex (whitespace is ignored)"))
+}
+
+pub fn wipe(args: &WipeArgs) -> Result<ExitCode> {
+    eprintln!(
+        "okctl: warning: this erases the key in {} for good. The OnlyKey must be in config mode.",
+        args.slot
+    );
+    crate::confirm(
+        &format!("Wipe the key in {}?", args.slot),
+        args.yes,
+        &format!("left {} as it was", args.slot),
+    )?;
+    let mut device = OnlyKey::open_with_timeouts(Timeouts::default())?;
+    for line in wipe_into(&mut device, args.slot)? {
+        println!("{line}");
+    }
+    Ok(ExitCode::SUCCESS)
+}
+
+/// Wipe the key, then clear the label of an RSA or ECC slot. The label is
+/// cleared only once the wipe has succeeded: unlike the wipe, setting it
+/// works outside config mode, and a refused wipe must leave the key labelled.
+fn wipe_into<T: HidTransport>(device: &mut OnlyKey<T>, slot: KeySlot) -> Result<Vec<String>> {
+    let mut replies = vec![device.wipe_key(slot)?];
+    let labelled = match slot {
+        KeySlot::Ecc(ecc) => Some(Slot::Ecc(ecc)),
+        KeySlot::Rsa(rsa) => Some(Slot::Rsa(rsa)),
+        KeySlot::Hmac(_) => None,
+    };
+    if let Some(slot) = labelled {
+        replies.push(device.set_key_label(slot, "")?);
+    }
+    Ok(replies)
+}
+
+pub fn label(args: &LabelArgs) -> Result<ExitCode> {
+    super::check_key_label(&args.label)?;
+    let mut device = OnlyKey::open_with_timeouts(Timeouts::default())?;
+    println!("{}", device.set_key_label(args.slot, &args.label)?);
+    Ok(ExitCode::SUCCESS)
+}
+
+/// Warn that writing into `slot` replaces its key, and ask unless `yes`.
+fn confirm_replace(slot: KeySlot, yes: bool) -> Result<()> {
+    eprintln!(
+        "okctl: warning: this writes a key into {slot} and replaces any key already there, \
+         which cannot be recovered. The OnlyKey must be in config mode."
+    );
+    crate::confirm(
+        &format!("Write the key into {slot}?"),
+        yes,
+        &format!("left {slot} as it was"),
+    )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::key::KeyCmd;
+    use crate::{Cli, Cmd};
+    use clap::Parser;
+    use onlykey_agent::DeviceStatus;
+    use onlykey_agent::protocol::{Opcode, Report, encode_report};
+    use onlykey_agent::transport::fake::{ScriptedTransport, Step};
+    use std::time::Duration;
+
+    fn text(s: &str) -> Report {
+        let mut r = [0u8; 64];
+        r[..s.len()].copy_from_slice(s.as_bytes());
+        r
+    }
+
+    fn device(steps: Vec<Step>) -> OnlyKey<ScriptedTransport> {
+        let timeouts = Timeouts {
+            connect: Duration::from_millis(10),
+            connect_retry: Duration::from_millis(1),
+            poll: Duration::from_millis(1),
+            status: Duration::from_millis(50),
+            pubkey: Duration::from_millis(50),
+            sign: Duration::from_millis(50),
+            gap: Duration::from_millis(20),
+        };
+        let status = DeviceStatus::Unlocked {
+            version: "v3.1.0-prodc".into(),
+        };
+        OnlyKey::from_parts(ScriptedTransport::new(steps), status, timeouts)
+    }
+
+    fn setpriv(slot: u8, key_type: u8, payload: &[u8]) -> Step {
+        Step::ExpectWrite(
+            encode_report(Opcode::SetPriv, Some(slot), Some(key_type), payload).unwrap(),
+        )
+    }
+
+    fn ecc(n: &str) -> onlykey_agent::EccSlot {
+        n.parse().unwrap()
+    }
+
+    #[test]
+    fn ecc_keys_are_generated_with_their_usage() {
+        let mut ok = device(vec![
+            setpriv(105, 0x02 | 0x40 | 0x20, &[0xFF; 32]),
+            Step::Reply(text("Successfully set ECC Key")),
+        ]);
+        let usage = UsageArgs {
+            sign: true,
+            decrypt: true,
+            backup: false,
+        };
+        let got = generate_into(
+            &mut ok,
+            ecc("ECC5"),
+            KeyType::Nistp256,
+            usage.for_kind(KeyType::Nistp256).unwrap(),
+        )
+        .unwrap();
+        ok.into_transport().assert_done();
+        assert_eq!(got, Generated::Ecc("Successfully set ECC Key".into()));
+    }
+
+    #[test]
+    fn kem_keys_are_generated_and_their_public_key_returned() {
+        let mut steps = vec![setpriv(106, 6 | 0x20, &[0xFF; 32])];
+        steps.extend((0..19u8).map(|i| Step::Reply(std::array::from_fn(|j| i ^ j as u8))));
+        let mut ok = device(steps);
+        let Generated::Kem(public) =
+            generate_into(&mut ok, ecc("ECC6"), KeyType::XWing, KeyUsage::NONE).unwrap()
+        else {
+            panic!("expected a public key");
+        };
+        ok.into_transport().assert_done();
+        assert_eq!(public.len(), 1216);
+    }
+
+    /// An RSA key made here goes in as its primes, as `key import` sends them.
+    #[test]
+    fn a_generated_rsa_key_is_loaded_as_its_primes() {
+        let key = new_rsa_key(2048).unwrap();
+        let rsa = RsaSlot::new(3).unwrap();
+        let crate::key::SlotSecret::Rsa(primes) =
+            crate::key::slot_secret(&key, Slot::Rsa(rsa)).unwrap()
+        else {
+            panic!("expected RSA primes");
+        };
+        assert_eq!(primes.len(), 256);
+        let mut steps: Vec<Step> = primes
+            .chunks(57)
+            .map(|chunk| setpriv(3, 2 | 0x40, chunk))
+            .collect();
+        steps.push(Step::Reply(text("Successfully set RSA Key")));
+        let mut ok = device(steps);
+        assert_eq!(
+            load_rsa_key(&mut ok, rsa, KeyUsage::SIGN, &key).unwrap(),
+            "Successfully set RSA Key"
+        );
+        ok.into_transport().assert_done();
+        assert!(
+            key.public_key()
+                .to_openssh()
+                .unwrap()
+                .starts_with("ssh-rsa AAAA")
+        );
+    }
+
+    #[test]
+    fn usage_is_required_for_ecc_and_rsa_and_refused_for_the_rest() {
+        let none = UsageArgs::default();
+        let sign = UsageArgs {
+            sign: true,
+            ..UsageArgs::default()
+        };
+        assert!(
+            none.for_kind(KeyType::Ed25519)
+                .unwrap_err()
+                .to_string()
+                .contains("--sign")
+        );
+        assert!(none.for_kind(KeyType::Rsa).is_err());
+        assert_eq!(sign.for_kind(KeyType::Ed25519).unwrap(), KeyUsage::SIGN);
+        assert_eq!(none.for_kind(KeyType::XWing).unwrap(), KeyUsage::NONE);
+        assert!(
+            sign.for_kind(KeyType::MlKem768)
+                .unwrap_err()
+                .to_string()
+                .contains("only decrypt")
+        );
+        assert!(sign.for_kind(KeyType::Hmac).is_err());
+        let backup = UsageArgs {
+            backup: true,
+            ..UsageArgs::default()
+        };
+        assert_eq!(backup.for_kind(KeyType::Rsa).unwrap(), KeyUsage::BACKUP);
+    }
+
+    #[test]
+    fn loads_are_checked_against_the_slot_and_length() {
+        let slot = |s: &str| s.parse::<KeySlot>().unwrap();
+        assert!(check_load(slot("ECC1"), KeyType::Ed25519, &[1; 32]).is_ok());
+        assert!(check_load(slot("ECC1"), KeyType::XWing, &[1; 32]).is_ok());
+        assert!(check_load(slot("RSA2"), KeyType::Rsa, &[1; 512]).is_ok());
+        assert!(check_load(slot("HMAC1"), KeyType::Hmac, &[1; 20]).is_ok());
+        let err = |s, kind, len| {
+            check_load(slot(s), kind, &vec![1; len])
+                .unwrap_err()
+                .to_string()
+        };
+        assert_eq!(
+            err("RSA1", KeyType::Ed25519, 32),
+            "RSA1 cannot hold ed25519 keys; they go in ECC1 to ECC16"
+        );
+        assert!(err("ECC1", KeyType::Hmac, 20).contains("HMAC1 or HMAC2"));
+        assert!(err("ECC1", KeyType::Nistp256, 31).contains("must be 32 bytes"));
+        assert!(err("RSA1", KeyType::Rsa, 300).contains("p || q"));
+        assert!(err("HMAC2", KeyType::Hmac, 33).contains("1 to 32 bytes"));
+    }
+
+    #[test]
+    fn loaded_keys_go_to_the_right_request() {
+        let p_and_q: Vec<u8> = (0..=255).collect();
+        let mut steps = vec![
+            setpriv(103, 0x03 | 0x80 | 0x20, &[7; 32]),
+            Step::Reply(text("Successfully set ECC Key")),
+            setpriv(104, 5 | 0x20, &[8; 32]),
+            Step::Reply(text("Successfully set ECC Key")),
+        ];
+        for chunk in p_and_q.chunks(57) {
+            steps.push(setpriv(1, 2 | 0x40, chunk));
+        }
+        steps.push(Step::Reply(text("Successfully set RSA Key")));
+        steps.extend([
+            setpriv(130, 9, &[9; 20]),
+            Step::Reply(text("Successfully set HMAC Key")),
+        ]);
+        let mut ok = device(steps);
+        let slot = |s: &str| s.parse::<KeySlot>().unwrap();
+        load_into(
+            &mut ok,
+            slot("ECC3"),
+            KeyType::Secp256k1,
+            KeyUsage::BACKUP,
+            &[7; 32],
+        )
+        .unwrap();
+        load_into(
+            &mut ok,
+            slot("ECC4"),
+            KeyType::MlKem768,
+            KeyUsage::NONE,
+            &[8; 32],
+        )
+        .unwrap();
+        assert_eq!(
+            load_into(
+                &mut ok,
+                slot("RSA1"),
+                KeyType::Rsa,
+                KeyUsage::SIGN,
+                &p_and_q
+            )
+            .unwrap(),
+            "Successfully set RSA Key"
+        );
+        load_into(
+            &mut ok,
+            slot("HMAC1"),
+            KeyType::Hmac,
+            KeyUsage::NONE,
+            &[9; 20],
+        )
+        .unwrap();
+        ok.into_transport().assert_done();
+    }
+
+    #[test]
+    fn hmac_keys_are_refused_up_front_on_firmware_310() {
+        let err = refuse_hmac_on_newer_firmware(Some("v3.1.0-prodc")).unwrap_err();
+        assert!(err.to_string().contains("OnlyKey app"), "{err}");
+        assert!(refuse_hmac_on_newer_firmware(Some("v3.0.4-prodc")).is_ok());
+        // A locked token reports no version; the token then answers itself.
+        assert!(refuse_hmac_on_newer_firmware(None).is_ok());
+    }
+
+    #[test]
+    fn hex_key_files_ignore_whitespace() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("key.hex");
+        std::fs::write(&path, "0102 0304\n0a0B\n").unwrap();
+        assert_eq!(&read_hex_key(&path).unwrap()[..], [1, 2, 3, 4, 10, 11]);
+        std::fs::write(&path, "not hex").unwrap();
+        assert!(
+            read_hex_key(&path)
+                .unwrap_err()
+                .to_string()
+                .contains("not a key in hex")
+        );
+        std::fs::write(&path, " \n").unwrap();
+        assert!(
+            read_hex_key(&path)
+                .unwrap_err()
+                .to_string()
+                .contains("holds no key")
+        );
+    }
+
+    #[test]
+    fn a_wipe_clears_the_label_only_once_it_succeeds() {
+        let wipe = |slot: u8| {
+            Step::ExpectWrite(encode_report(Opcode::WipePriv, Some(slot), Some(0), &[]).unwrap())
+        };
+        let clear_label = |number: u8| {
+            Step::ExpectWrite(encode_report(Opcode::SetSlot, Some(number), Some(1), &[]).unwrap())
+        };
+        let mut ok = device(vec![
+            wipe(103),
+            Step::Reply(text("Successfully wiped ECC Key")),
+            clear_label(31),
+            Step::Reply(text("Successfully set Label")),
+            wipe(130),
+            Step::Reply(text("Successfully wiped HMAC Key")),
+            wipe(2),
+            Step::Reply(text("Error not in config mode")),
+        ]);
+        let slot = |s: &str| s.parse::<KeySlot>().unwrap();
+        assert_eq!(
+            wipe_into(&mut ok, slot("ECC3")).unwrap(),
+            ["Successfully wiped ECC Key", "Successfully set Label"]
+        );
+        assert_eq!(
+            wipe_into(&mut ok, slot("HMAC1")).unwrap(),
+            ["Successfully wiped HMAC Key"]
+        );
+        let err = wipe_into(&mut ok, slot("RSA2")).unwrap_err();
+        assert!(err.to_string().contains("config mode"), "{err}");
+        ok.into_transport().assert_done();
+    }
+
+    #[test]
+    fn key_commands_are_parsed() {
+        let cli = Cli::try_parse_from([
+            "okctl", "key", "generate", "ECC2", "--type", "ed25519", "--sign", "-y",
+        ])
+        .unwrap();
+        let Cmd::Key(KeyCmd::Generate(args)) = cli.command else {
+            panic!("expected key generate");
+        };
+        assert_eq!(args.kind, KeyType::Ed25519);
+        assert!(args.usage.sign && !args.usage.decrypt && args.yes);
+        let cli =
+            Cli::try_parse_from(["okctl", "key", "load", "HMAC2", "--type", "hmac", "-"]).unwrap();
+        let Cmd::Key(KeyCmd::Load(args)) = cli.command else {
+            panic!("expected key load");
+        };
+        assert_eq!(args.slot, "HMAC2".parse().unwrap());
+        assert_eq!(args.file, PathBuf::from("-"));
+        let cli = Cli::try_parse_from([
+            "okctl", "key", "generate", "RSA1", "--type", "rsa", "--bits", "4096", "--sign",
+        ])
+        .unwrap();
+        let Cmd::Key(KeyCmd::Generate(args)) = cli.command else {
+            panic!("expected key generate");
+        };
+        assert_eq!(args.slot, "RSA1".parse().unwrap());
+        assert_eq!(args.bits, Some(4096));
+        assert!(
+            Cli::try_parse_from(["okctl", "key", "generate", "HMAC1", "--type", "hmac"]).is_err()
+        );
+        assert!(Cli::try_parse_from(["okctl", "key", "wipe", "HMAC3"]).is_err());
+        let cli = Cli::try_parse_from(["okctl", "key", "label", "ECC4", ""]).unwrap();
+        assert!(
+            matches!(cli.command, Cmd::Key(KeyCmd::Label(LabelArgs { ref label, .. })) if label.is_empty())
+        );
+    }
+}

@@ -857,6 +857,7 @@ dependencies = [
  "anyhow",
  "clap",
  "clap_complete",
+ "hex",
  "onlykey-agent",
  "rand_core",
  "ssh-key",
