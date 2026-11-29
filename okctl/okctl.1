@@ -598,11 +598,11 @@ step and waits for Enter once the PIN is typed (Ctrl\-D cancels, leaving the
 PIN as it was).
 So it needs a terminal.
 .IP
-The token sets PINs only when it is new or wiped, or in config mode (hold
-button 6 until it flashes red, then enter the PIN); otherwise it does not
-answer, and okctl says so.
-On a new token, set the primary PIN first: okctl refuses the others until
-it is.
+The token sets PINs only when it is new or wiped, until it is first
+replugged after that, or in config mode (hold button 6 until it flashes red,
+then enter the PIN); otherwise it does not answer, and okctl says so.
+On a new token, set the primary PIN first, then the self-destruct and
+second-profile PINs in the same session, before replugging it.
 If the two entries differ or are not 7 to 10 digits, the token keeps the old
 PIN, and okctl says what went wrong.
 .TP

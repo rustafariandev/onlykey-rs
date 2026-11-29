@@ -2,11 +2,11 @@
 //! PIN never passes through the computer; okctl only tells the user when to
 //! type it and the token when they have.
 
-use anyhow::{Result, anyhow, bail};
+use anyhow::{Result, anyhow};
 use clap::{Args, Subcommand};
 use onlykey_agent::challenge::ask_terminal;
 use onlykey_agent::setup::{PinKind, PinPrompt, SetupError};
-use onlykey_agent::{DeviceError, DeviceStatus, HidTransport, OnlyKey, Timeouts};
+use onlykey_agent::{DeviceError, HidTransport, OnlyKey, Timeouts};
 use std::process::ExitCode;
 
 #[derive(Debug, Subcommand)]
@@ -98,12 +98,9 @@ fn set_pin_on<T: HidTransport>(
     kind: PinKind,
     ask: &mut dyn FnMut(PinPrompt) -> Answer,
 ) -> Result<()> {
-    if kind != PinKind::Primary && matches!(device.status(), DeviceStatus::Uninitialized) {
-        bail!(
-            "this OnlyKey has no PIN yet; set the primary PIN first, with `okctl pin set`, \
-             then the {kind} PIN"
-        );
-    }
+    // No check that the primary PIN comes first: after the first PIN is
+    // set the token still reports UNINITIALIZED until it is replugged
+    // (okcore.cpp set_time), which is just when it takes the other PINs.
     let mut answered = false;
     let result = device.set_pin(kind, &mut |prompt| match ask(prompt) {
         Answer::Typed => {
@@ -145,6 +142,7 @@ mod tests {
     use super::*;
     use crate::{Cli, Cmd};
     use clap::Parser;
+    use onlykey_agent::DeviceStatus;
     use onlykey_agent::protocol::{Opcode, Report, encode_report};
     use onlykey_agent::transport::fake::{ScriptedTransport, Step};
     use std::time::Duration;
@@ -274,12 +272,16 @@ mod tests {
         assert!(err.to_string().contains("locked"), "{err}");
     }
 
+    /// Right after the first PIN is set the token still reports UNINITIALIZED,
+    /// and that is when it takes the other PINs without config mode.
     #[test]
-    fn other_pins_wait_for_the_primary_on_a_new_token() {
-        let mut ok = device(DeviceStatus::Uninitialized, vec![]);
-        let err = set_pin_on(&mut ok, PinKind::SelfDestruct, &mut |_| Answer::Typed).unwrap_err();
+    fn other_pins_are_set_in_the_first_session() {
+        let mut ok = device(
+            DeviceStatus::Uninitialized,
+            full_exchange(Opcode::PinSecondProfile, Opcode::PinSelfDestruct),
+        );
+        set_pin_on(&mut ok, PinKind::SelfDestruct, &mut |_| Answer::Typed).unwrap();
         ok.into_transport().assert_done();
-        assert!(err.to_string().contains("primary PIN first"), "{err}");
     }
 
     #[test]
