@@ -194,7 +194,7 @@ const CLOSE_THE_APP: &str = "close the OnlyKey app, if it is running, before you
 
 /// The directories udev reads rules from, highest priority first: a file
 /// in one hides a file of the same name in any later one (udev(7)).
-#[cfg(any(target_os = "linux", test))]
+#[cfg(target_os = "linux")]
 const UDEV_RULE_DIRS: [&str; 5] = [
     "/etc/udev/rules.d",
     "/run/udev/rules.d",
