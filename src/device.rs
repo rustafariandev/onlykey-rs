@@ -114,13 +114,14 @@ impl Default for Timeouts {
 /// The three button presses the device expects for `message`.
 ///
 /// The device hashes the whole assembled message and picks bytes 0, 15 and
-/// 31, each modulo the number of buttons: 6, but 3 on an OnlyKey DUO, whose
-/// firmware version ends in `d` (`c` on the original OnlyKey).
+/// 31, each modulo the number of buttons: 6, but 3 on an OnlyKey DUO. The
+/// firmware version ends in the hardware model: `p` or `n` on a DUO (with or
+/// without a PIN), `c` on the colour OnlyKey, `o` on the first original.
 pub fn challenge_digits(message: &[u8], firmware_version: &str) -> [u8; 3] {
     let digest = Sha256::digest(message);
     let buttons = if firmware_version == FIVE_BUTTON_FIRMWARE {
         5
-    } else if firmware_version.ends_with('d') {
+    } else if firmware_version.ends_with(['p', 'n']) {
         3
     } else {
         6
@@ -725,10 +726,18 @@ mod tests {
                 "{} bytes",
                 payload.len()
             );
+            for duo in ["v3.1.0-prodp", "v3.1.0-prodn"] {
+                assert_eq!(
+                    challenge_digits(&payload, duo),
+                    crate::goldens::digits(&case["digits_duo"]),
+                    "{} bytes on a DUO ({duo})",
+                    payload.len()
+                );
+            }
             assert_eq!(
-                challenge_digits(&payload, "v3.1.0-prodd"),
-                crate::goldens::digits(&case["digits_duo"]),
-                "{} bytes on a DUO",
+                challenge_digits(&payload, "v3.0.4-prodo"),
+                crate::goldens::digits(&case["digits"]),
+                "{} bytes on the first original",
                 payload.len()
             );
         }

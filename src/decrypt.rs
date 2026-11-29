@@ -1094,7 +1094,7 @@ mod tests {
                 goldens::digits(&case["digits"])
             );
             assert_eq!(
-                derived_xwing_digits(&request, "v3.1.0-prodd"),
+                derived_xwing_digits(&request, "v3.1.0-prodp"),
                 goldens::digits(&case["digits_duo"])
             );
         }
