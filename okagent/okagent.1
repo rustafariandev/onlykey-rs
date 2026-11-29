@@ -485,12 +485,14 @@ A passphrase-protected
 is decrypted with a passphrase asked for on the terminal.
 The key is written for signing only.
 .IP
-The token must be in config mode (the OnlyKey documentation says how to
-enter it); otherwise it refuses the key and nothing changes.
+The token writes keys only in config mode, and in config mode it does not
+answer any request for a slot's key, so the import has two steps.
+Start it with the token unlocked as usual.
 okagent first asks the slot for its key, so the token flashes red if the slot
 is empty.
-When the slot already holds a different key, its type and fingerprint are
-shown and it is replaced only if you answer
+A slot already holding the same key is left as it is.
+When the slot holds a different key, its type and fingerprint are shown and
+it is replaced only if you answer
 .BR y ;
 .B \-y
 .RB ( \-\-yes )
@@ -498,10 +500,18 @@ replaces it without asking, and without a terminal to ask on okagent stops
 unless
 .B \-y
 is given.
-A slot already holding the same key is left as it is.
-After writing, okagent reads the slot's public key back and fails unless it
-is the key from
-.IR file .
+okagent then asks you to put the token in config mode (hold button 6 until
+it flashes red, then enter the PIN) and writes the key once the token has
+locked and unlocked again; it gives up, writing nothing, after two minutes.
+The token signs with the new key only once it has left config mode (hold
+button 3, or replug it, and enter the PIN);
+.B slots \-f
+then shows the key.
+.IP
+If the token is already in config mode when the import starts, the slot
+cannot be checked: okagent asks before writing anyway, and
+.B \-y
+writes without asking.
 .B \-\-label
 also sets the slot's label (at most 16 bytes), as
 .B slots

@@ -150,21 +150,27 @@ impl<T: HidTransport> OnlyKey<T> {
         timeouts: Timeouts,
         epoch: u32,
     ) -> Result<Self, DeviceError> {
-        transport.write_report(&protocol::settime_report(epoch))?;
-        let status = match await_response(&mut transport, &timeouts, timeouts.status)? {
-            Response::Status(status) => status,
-            Response::DeviceError(text) => return Err(DeviceError::Firmware(text)),
-            other => {
-                tracing::warn!(?other, "unexpected reply to settime");
-                DeviceStatus::Locked
-            }
-        };
+        let status = settime(&mut transport, &timeouts, epoch)?;
         tracing::debug!(?status, "connected");
         Ok(OnlyKey {
             transport,
             status,
             timeouts,
         })
+    }
+
+    /// Send `OKSETTIME` again and keep the lock state it reports, to follow
+    /// the user locking or unlocking the token (entering config mode does
+    /// both) without reopening it.
+    pub fn refresh_status(&mut self) -> Result<&DeviceStatus, DeviceError> {
+        self.refresh_status_at(epoch_now())
+    }
+
+    /// [`Self::refresh_status`] with the time to send given.
+    pub fn refresh_status_at(&mut self, epoch: u32) -> Result<&DeviceStatus, DeviceError> {
+        self.status = settime(&mut self.transport, &self.timeouts, epoch)?;
+        tracing::debug!(status = ?self.status, "status refreshed");
+        Ok(&self.status)
     }
 
     pub fn status(&self) -> &DeviceStatus {
@@ -382,16 +388,29 @@ impl<T: HidTransport> OnlyKey<T> {
     /// "Successfully ..." reply is returned; anything else becomes an error,
     /// after any further replies already on their way are drained so they
     /// cannot be taken for the answer to the next request.
+    ///
+    /// A stray "unlocked" status report before the reply is skipped: the
+    /// firmware answers status requests queued while it was locked (as
+    /// while entering config mode) once the PIN is entered, ahead of
+    /// anything sent later.
     pub(crate) fn await_confirmation(&mut self, timeout: Duration) -> Result<String, DeviceError> {
-        let reply = match await_response(&mut self.transport, &self.timeouts, timeout)? {
-            Response::Data(report) => protocol::report_text(&report),
-            Response::DeviceError(text) => text,
-            Response::Status(DeviceStatus::Locked) => return Err(DeviceError::Locked),
-            Response::Status(DeviceStatus::Uninitialized) => {
-                return Err(DeviceError::Uninitialized);
-            }
-            Response::Status(DeviceStatus::Unlocked { .. }) | Response::Filler => {
-                return Err(DeviceError::NoResponse(timeout));
+        let deadline = Instant::now() + timeout;
+        let reply = loop {
+            let left = deadline.saturating_duration_since(Instant::now());
+            let response = match await_response(&mut self.transport, &self.timeouts, left) {
+                Err(DeviceError::NoResponse(_)) => return Err(DeviceError::NoResponse(timeout)),
+                other => other?,
+            };
+            match response {
+                Response::Data(report) => break protocol::report_text(&report),
+                Response::DeviceError(text) => break text,
+                Response::Status(DeviceStatus::Locked) => return Err(DeviceError::Locked),
+                Response::Status(DeviceStatus::Uninitialized) => {
+                    return Err(DeviceError::Uninitialized);
+                }
+                response @ (Response::Status(DeviceStatus::Unlocked { .. }) | Response::Filler) => {
+                    tracing::debug!(?response, "skipping report before the reply");
+                }
             }
         };
         tracing::debug!(%reply, "management reply");
@@ -453,6 +472,13 @@ impl<T: HidTransport> OnlyKey<T> {
         }
     }
 
+    /// Read and discard whatever replies are still on their way, until the
+    /// token has been quiet for [`Timeouts::gap`]: answers to requests sent
+    /// while it was locked arrive once it is unlocked.
+    pub fn discard_replies(&mut self) {
+        self.drain();
+    }
+
     /// Give the transport back, e.g. to close it.
     pub fn into_transport(self) -> T {
         self.transport
@@ -499,6 +525,25 @@ fn firmware_error(text: String) -> DeviceError {
 }
 
 /// Read until a non-filler report arrives or `timeout` elapses.
+/// Send `OKSETTIME` and read the lock state from the reply.
+fn settime<T: HidTransport>(
+    transport: &mut T,
+    timeouts: &Timeouts,
+    epoch: u32,
+) -> Result<DeviceStatus, DeviceError> {
+    transport.write_report(&protocol::settime_report(epoch))?;
+    Ok(
+        match await_response(transport, timeouts, timeouts.status)? {
+            Response::Status(status) => status,
+            Response::DeviceError(text) => return Err(DeviceError::Firmware(text)),
+            other => {
+                tracing::warn!(?other, "unexpected reply to settime");
+                DeviceStatus::Locked
+            }
+        },
+    )
+}
+
 fn await_response<T: HidTransport>(
     transport: &mut T,
     timeouts: &Timeouts,
@@ -601,6 +646,31 @@ mod tests {
         ]);
         let ok = OnlyKey::handshake(t, fast(), 1_700_000_000).unwrap();
         assert_eq!(ok.firmware_version(), Some("v3.0.4-prodc"));
+        ok.into_transport().assert_done();
+    }
+
+    #[test]
+    fn refresh_status_follows_the_lock_state() {
+        let t = ScriptedTransport::new(vec![
+            Step::ExpectWrite(protocol::settime_report(1)),
+            Step::Reply(text("UNLOCKEDv3.1.0-prodc")),
+            Step::ExpectWrite(protocol::settime_report(2)),
+            Step::Reply(text("INITIALIZED")),
+            Step::ExpectWrite(protocol::settime_report(3)),
+            Step::Reply(text("UNLOCKEDv3.1.0-prodc")),
+        ]);
+        let mut ok = OnlyKey::handshake(t, fast(), 1).unwrap();
+        assert_eq!(ok.refresh_status_at(2).unwrap(), &DeviceStatus::Locked);
+        assert!(matches!(
+            ok.public_key(&derived(Curve::Ed25519)),
+            Err(DeviceError::Locked)
+        ));
+        assert_eq!(
+            ok.refresh_status_at(3).unwrap().clone(),
+            DeviceStatus::Unlocked {
+                version: "v3.1.0-prodc".into()
+            }
+        );
         ok.into_transport().assert_done();
     }
 
