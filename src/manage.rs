@@ -31,6 +31,7 @@
 //! # Ok(()) }
 //! ```
 
+use crate::decrypt::KemKind;
 use crate::device::{DeviceError, OnlyKey};
 use crate::identity::{Curve, EccSlot, IdentityError, RsaSlot, Slot};
 use crate::protocol::{self, CHUNK_SIZE, Opcode, REPORT_SIZE, RSA_LENGTHS, RawPublicKey, Report};
@@ -609,19 +610,15 @@ pub enum StoredPublicKey {
 /// Reports in the reply for an ML-KEM-768 or X-Wing public key.
 const KEM_KEY_REPORTS: usize = crate::decrypt::XWING_PUBLIC_KEY_LEN / REPORT_SIZE;
 
-/// Tell an ML-KEM-768 key from an X-Wing key by the last of its 19
-/// reports. The firmware sends no length: an ML-KEM key ends halfway
-/// through the last report, whose second half then still holds the bytes of
-/// the report before; an X-Wing key fills it with its X25519 key.
+/// An ML-KEM-768 or X-Wing key from all 19 reports of its reply.
 fn kem_public_key(reports: &[Report]) -> StoredPublicKey {
-    let bytes = reports.concat();
-    let [.., before, last] = reports else {
-        unreachable!("called with all {KEM_KEY_REPORTS} reports")
-    };
-    if last[32..] == before[32..] {
-        StoredPublicKey::MlKem768(bytes[..crate::decrypt::MLKEM768_PUBLIC_KEY_LEN].to_vec())
-    } else {
-        StoredPublicKey::XWing(bytes)
+    let mut bytes = reports.concat();
+    match crate::decrypt::kem_kind_of_reply(&bytes) {
+        KemKind::MlKem768 => {
+            bytes.truncate(crate::decrypt::MLKEM768_PUBLIC_KEY_LEN);
+            StoredPublicKey::MlKem768(bytes)
+        }
+        KemKind::XWing => StoredPublicKey::XWing(bytes),
     }
 }
 

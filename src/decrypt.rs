@@ -93,6 +93,12 @@ pub enum DecryptError {
         len: usize,
         expected: usize,
     },
+    #[error("{slot} holds an {holds} key, not {requested}")]
+    WrongKemKind {
+        slot: EccSlot,
+        holds: KemKind,
+        requested: KemKind,
+    },
 }
 
 /// A curve for ECDH.
@@ -251,6 +257,21 @@ impl KemKind {
     }
 }
 
+/// Tell an ML-KEM-768 public key from an X-Wing one in the token's reply,
+/// all 19 reports of it. The reply has no length: an ML-KEM key ends
+/// halfway through the last report, whose second half then still holds the
+/// bytes of the report before; an X-Wing key fills it with its X25519 key.
+pub(crate) fn kem_kind_of_reply(reply: &[u8]) -> KemKind {
+    assert_eq!(reply.len(), XWING_PUBLIC_KEY_LEN);
+    let (rest, last) = reply.split_at(XWING_PUBLIC_KEY_LEN - REPORT_SIZE);
+    let before = &rest[rest.len() - REPORT_SIZE..];
+    if last[32..] == before[32..] {
+        KemKind::MlKem768
+    } else {
+        KemKind::XWing
+    }
+}
+
 impl fmt::Display for KemKind {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.write_str(match self {
@@ -367,14 +388,36 @@ impl<T: HidTransport> OnlyKey<T> {
             .map(Zeroizing::new)
     }
 
-    /// The public key of the ML-KEM-768 or X-Wing key in `slot`. The reply
-    /// does not say which kind it is, so `kind` must.
+    /// The public key of the ML-KEM-768 or X-Wing key in `slot`, which must
+    /// hold a key of that `kind` ([`DecryptError::WrongKemKind`] if not).
     pub fn kem_public_key(&mut self, slot: EccSlot, kind: KemKind) -> Result<Vec<u8>, DeviceError> {
         self.require_unlocked()?;
         self.require_firmware("ML-KEM and X-Wing keys", KEM_FIRMWARE)?;
         self.write_reports(&[protocol::getpubkey_report(slot.device_slot(), 0, &[0; 32])])?;
         let timeout = self.timeouts().pubkey;
-        self.await_bytes(timeout, kind.public_key_len())
+        self.await_kem_public_key(timeout, slot, kind)
+    }
+
+    /// Read a KEM public key reply, which is 19 reports for either kind,
+    /// and check that it is a key of `kind`.
+    fn await_kem_public_key(
+        &mut self,
+        timeout: std::time::Duration,
+        slot: EccSlot,
+        kind: KemKind,
+    ) -> Result<Vec<u8>, DeviceError> {
+        let mut key = self.await_bytes(timeout, XWING_PUBLIC_KEY_LEN)?;
+        let holds = kem_kind_of_reply(&key);
+        if holds != kind {
+            return Err(DecryptError::WrongKemKind {
+                slot,
+                holds,
+                requested: kind,
+            }
+            .into());
+        }
+        key.truncate(kind.public_key_len());
+        Ok(key)
     }
 
     /// Have the token generate an ML-KEM-768 or X-Wing key in `slot`,
@@ -389,7 +432,7 @@ impl<T: HidTransport> OnlyKey<T> {
         // An all-0xFF key asks the token to generate one.
         self.write_kem_slot(slot, kind, &[0xFF; 32])?;
         let timeout = self.timeouts().sign;
-        self.await_bytes(timeout, kind.public_key_len())
+        self.await_kem_public_key(timeout, slot, kind)
     }
 
     /// Store an ML-KEM-768 or X-Wing key, given as its 32-byte seed, in
@@ -903,6 +946,48 @@ mod tests {
             .unwrap();
         assert_eq!(read, generated);
         ok.into_transport().assert_done();
+    }
+
+    /// An ML-KEM-768 key's reply: 19 reports, the last half-filled, its
+    /// second half still holding the report before's.
+    fn mlkem_reply() -> Vec<Step> {
+        let mut reports: Vec<Report> = (0..19).map(data).collect();
+        let before = reports[17];
+        reports[18][32..].copy_from_slice(&before[32..]);
+        reports.into_iter().map(Step::Reply).collect()
+    }
+
+    #[test]
+    fn a_kem_key_of_the_other_kind_is_refused() {
+        let read = |kind, reply: Vec<Step>| {
+            let mut steps = vec![Step::ExpectWrite(protocol::getpubkey_report(
+                103, 0, &[0; 32],
+            ))];
+            steps.extend(reply);
+            let mut ok = device("v3.1.0-prodc", steps);
+            ok.kem_public_key("ECC3".parse().unwrap(), kind)
+        };
+        let xwing = || (0..19).map(|i| Step::Reply(data(i))).collect();
+        for (requested, holds, reply) in [
+            (KemKind::MlKem768, KemKind::XWing, xwing()),
+            (KemKind::XWing, KemKind::MlKem768, mlkem_reply()),
+        ] {
+            match read(requested, reply) {
+                Err(DeviceError::Decrypt(DecryptError::WrongKemKind {
+                    holds: got,
+                    requested: r,
+                    ..
+                })) => assert_eq!((got, r), (holds, requested)),
+                other => panic!("{requested} from an {holds} slot: {other:?}"),
+            }
+        }
+        let key = read(KemKind::MlKem768, mlkem_reply()).unwrap();
+        assert_eq!(key.len(), MLKEM768_PUBLIC_KEY_LEN);
+        assert_eq!(&key[1152..], &data(18)[..32]);
+        assert_eq!(
+            read(KemKind::XWing, xwing()).unwrap().len(),
+            XWING_PUBLIC_KEY_LEN
+        );
     }
 
     #[test]
