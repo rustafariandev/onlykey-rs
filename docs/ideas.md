@@ -6,10 +6,10 @@ group, ordered by how much they give for the effort.
 
 ## Token key management
 
-1. **`okagent slots`**: list which of ECC1 to ECC16 and RSA1 to RSA4 hold a
+1. **`okagent slots`** (done for 3.0.0; now `okctl key list`): list which of ECC1 to ECC16 and RSA1 to RSA4 hold a
    key, with its type and fingerprint. Today an empty slot only shows up as
    "Error no ECC Private Key set in this slot" when it is used.
-2. **`okagent import --slot ECC3 FILE`**: write an existing ed25519,
+2. **`okagent import --slot ECC3 FILE`** (done for 3.0.0; now `okctl key import`): write an existing ed25519,
    nistp256 or RSA private key into a slot, so the OnlyKey app is no longer
    needed for that. It overwrites whatever the slot holds, so it needs a
    confirmation step, and it needs testing on hardware.

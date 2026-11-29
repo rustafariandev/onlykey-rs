@@ -127,21 +127,45 @@ fn init_logging(verbose: u8) {
 /// The contents of `path`, or of standard input for `-`, for a secret
 /// such as a password or key; `what` names it in errors.
 fn read_secret(path: &std::path::Path, what: &str) -> Result<zeroize::Zeroizing<String>> {
-    use std::io::Read;
-    let mut text = zeroize::Zeroizing::new(String::new());
+    let read = |reader: &mut dyn std::io::Read| read_capped(reader, what);
     if path == std::path::Path::new("-") {
-        std::io::stdin().read_to_string(&mut text).map_err(|e| {
-            anyhow::anyhow!(e).context(format!("cannot read the {what} from standard input"))
-        })?;
+        read(&mut std::io::stdin().lock())
+            .map_err(|e| e.context(format!("cannot read the {what} from standard input")))
     } else {
         std::fs::File::open(path)
-            .and_then(|mut f| f.read_to_string(&mut text))
-            .map_err(|e| {
-                anyhow::anyhow!(e)
-                    .context(format!("cannot read the {what} from {}", path.display()))
-            })?;
+            .map_err(anyhow::Error::from)
+            .and_then(|mut f| read(&mut f))
+            .map_err(|e| e.context(format!("cannot read the {what} from {}", path.display())))
     }
-    Ok(text)
+}
+
+/// The most a secret file may hold; far more than any key or password.
+const MAX_SECRET_FILE: usize = 16 * 1024;
+
+/// Read all of `reader` into one buffer allocated up front and never grown,
+/// so no unwiped copy of the secret is left behind by a reallocation.
+fn read_capped(reader: &mut dyn std::io::Read, what: &str) -> Result<zeroize::Zeroizing<String>> {
+    let mut buf = zeroize::Zeroizing::new(vec![0u8; MAX_SECRET_FILE]);
+    let mut len = 0;
+    loop {
+        if len == buf.len() {
+            anyhow::bail!("the {what} is longer than {MAX_SECRET_FILE} bytes");
+        }
+        match reader.read(&mut buf[len..]) {
+            Ok(0) => break,
+            Ok(n) => len += n,
+            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => {}
+            Err(e) => return Err(e.into()),
+        }
+    }
+    buf.truncate(len);
+    String::from_utf8(std::mem::take(&mut *buf))
+        .map(zeroize::Zeroizing::new)
+        .map_err(|e| {
+            // The bytes are the secret: wipe them before dropping the error.
+            zeroize::Zeroize::zeroize(&mut e.into_bytes());
+            anyhow::anyhow!("the {what} is not UTF-8 text")
+        })
 }
 
 /// Drop one trailing newline (`\n` or `\r\n`), as `echo` or an editor
@@ -174,6 +198,24 @@ fn confirm(question: &str, yes: bool, refused: &str) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn secrets_are_read_whole_and_capped() {
+        let read = |bytes: &[u8]| read_capped(&mut &bytes[..], "key");
+        assert_eq!(&*read(b"abc\n").unwrap(), "abc\n");
+        assert_eq!(&*read(b"").unwrap(), "");
+        assert!(
+            read(&vec![b'a'; MAX_SECRET_FILE])
+                .unwrap_err()
+                .to_string()
+                .contains("longer than")
+        );
+        assert_eq!(
+            read(&vec![b'a'; MAX_SECRET_FILE - 1]).unwrap().len(),
+            MAX_SECRET_FILE - 1
+        );
+        assert!(read(b"\xff").unwrap_err().to_string().contains("not UTF-8"));
+    }
 
     #[test]
     fn the_command_line_is_well_formed() {

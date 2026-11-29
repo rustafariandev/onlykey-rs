@@ -270,7 +270,11 @@ fn import_key<T: HidTransport>(
     let fingerprint = key.public_key().fingerprint(HashAlg::Sha256);
     let mut message = format!("Imported {} key {fingerprint} into {slot}", key.algorithm());
     if let Some(label) = label {
-        device.set_key_label(slot, label)?;
+        device.set_key_label(slot, label).map_err(|e| {
+            anyhow!(e).context(format!(
+                "{message}, but setting its label failed; `okctl key label {slot} LABEL` sets it"
+            ))
+        })?;
         message.push_str(&format!(", labelled {label:?}"));
     }
     Ok(message)
@@ -556,6 +560,30 @@ mod tests {
     }
 
     #[test]
+    fn a_failed_label_after_an_import_says_the_key_is_in() {
+        let key = ed25519();
+        let secret = slot_secret(&key, ecc3()).unwrap();
+        let SlotSecret::Ecc(_, seed) = &secret else {
+            unreachable!()
+        };
+        let mut ok = device(vec![
+            Step::ExpectWrite(
+                encode_report(Opcode::SetPriv, Some(103), Some(0x41), &seed[..]).unwrap(),
+            ),
+            Step::Reply(text("Successfully set ECC Key")),
+            Step::ExpectWrite(
+                encode_report(Opcode::SetSlot, Some(31), Some(1), b"deploy").unwrap(),
+            ),
+            Step::Reply(text("Error writing label")),
+        ]);
+        let err = import_key(&mut ok, ecc3(), &key, &secret, Some("deploy")).unwrap_err();
+        ok.into_transport().assert_done();
+        let err = format!("{err:#}");
+        assert!(err.contains("Imported ssh-ed25519 key"), "{err}");
+        assert!(err.contains("setting its label failed"), "{err}");
+    }
+
+    #[test]
     fn a_token_outside_config_mode_is_reported() {
         let key = ed25519();
         let secret = slot_secret(&key, ecc3()).unwrap();
@@ -703,7 +731,7 @@ mod tests {
     }
 
     #[test]
-    fn slots_without_f_or_v_reads_only_labels() {
+    fn key_list_without_f_or_p_reads_only_labels() {
         use onlykey_agent::protocol::{Opcode, encode_report};
         use onlykey_agent::transport::fake::{ScriptedTransport, Step};
 
@@ -776,7 +804,7 @@ mod tests {
         };
         let mut device = OnlyKey::from_parts(ScriptedTransport::new(steps), status, timeouts);
         let slot = |s: &str| s.parse::<Slot>().unwrap();
-        // -v without -f: the public key under its slot, and no fingerprint.
+        // -p without -f: the public key under its slot, and no fingerprint.
         let view = SlotView {
             fingerprint: false,
             public_key: true,

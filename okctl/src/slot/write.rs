@@ -186,7 +186,9 @@ fn read_secrets(args: &SetArgs) -> Result<Secrets> {
             &format!("TOTP secret for slot {} (base32):", args.slot),
             true,
         ) else {
-            bail!("no terminal to ask for the TOTP secret on; use --totp-file");
+            bail!(
+                "no terminal to ask for the TOTP secret on, or it was over 256 bytes; use --totp-file"
+            );
         };
         Some(secret)
     } else if let Some(path) = &args.totp_file {
@@ -208,7 +210,7 @@ fn read_secrets(args: &SetArgs) -> Result<Secrets> {
 fn ask_password(slot: ButtonSlot) -> Result<Zeroizing<String>> {
     let ask = |prompt: &str| {
         ask_terminal(prompt, true)
-            .ok_or_else(|| anyhow!("no terminal to ask for the password on; use --password-file"))
+            .ok_or_else(|| anyhow!("no terminal to ask for the password on, or it was over 256 bytes; use --password-file"))
     };
     let first = ask(&format!("Password for slot {slot}:"))?;
     let again = ask("Again:")?;
@@ -267,6 +269,12 @@ fn fields<'a>(args: &'a SetArgs, secrets: &'a Secrets) -> Result<Vec<SlotField<'
         fields.push(SlotField::Delay2(n));
     }
     if let Some(password) = &secrets.password {
+        if password.is_empty() {
+            bail!(
+                "the password is empty, which would clear the slot's password; to clear a slot, \
+                 `okctl slot wipe` it"
+            );
+        }
         if password.len() > MAX_FIELD_LEN {
             bail!(
                 "the password is {} bytes; a slot holds at most {MAX_FIELD_LEN}",
@@ -515,6 +523,17 @@ mod tests {
                 .unwrap_err()
                 .to_string()
                 .contains("--totp sets")
+        );
+        let args = parse(&["okctl", "slot", "set", "1a", "--password-file", "x"]);
+        let empty = Secrets {
+            password: Some(Zeroizing::new(String::new())),
+            totp: None,
+        };
+        assert!(
+            fields(&args, &empty)
+                .unwrap_err()
+                .to_string()
+                .contains("password is empty")
         );
         assert!(
             Cli::try_parse_from([

@@ -149,8 +149,11 @@ fn passphrase(args: &PassphraseArgs) -> Result<ExitCode> {
 
 fn ask_passphrase() -> Result<Zeroizing<String>> {
     let ask = |prompt: &str| {
-        ask_terminal(prompt, true)
-            .ok_or_else(|| anyhow!("no terminal to ask for the passphrase on; use --file"))
+        ask_terminal(prompt, true).ok_or_else(|| {
+            anyhow!(
+                "no terminal to ask for the passphrase on, or it was over 256 bytes; use --file"
+            )
+        })
     };
     let first = ask("Backup passphrase:")?;
     // Too short is said before asking again.

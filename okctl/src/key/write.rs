@@ -213,6 +213,7 @@ pub fn generate(args: &GenerateArgs) -> Result<ExitCode> {
     {
         bail!("the OnlyKey takes RSA-2048 and RSA-4096 keys, not RSA-{bits}");
     }
+    refuse_generated_backup_key(args.usage)?;
     let usage = args.usage.for_kind(args.kind)?;
     match (args.slot, args.kind) {
         (Slot::Rsa(rsa), KeyType::Rsa) => {
@@ -233,6 +234,21 @@ pub fn generate(args: &GenerateArgs) -> Result<ExitCode> {
             )
         }
     }
+}
+
+/// A backup key nobody else holds makes backups that can only ever be
+/// restored to this token: the firmware encrypts every backup to the backup
+/// key (and puts that key in the backup, encrypted to itself), so a
+/// replacement token cannot read them.
+fn refuse_generated_backup_key(usage: UsageArgs) -> Result<()> {
+    if usage.backup {
+        bail!(
+            "a generated backup key exists only on this OnlyKey, so its backups could never be \
+             restored to another one; `okctl key load --backup` a key you keep a copy of, or \
+             set a backup passphrase with `okctl backup passphrase`"
+        );
+    }
+    Ok(())
 }
 
 fn generate_on_token(
@@ -423,8 +439,9 @@ fn load_into<T: HidTransport>(
 fn read_hex_key(path: &Path) -> Result<Zeroizing<Vec<u8>>> {
     let shown = path.display();
     let text = crate::read_secret(path, "key")?;
-    let digits: Zeroizing<String> =
-        Zeroizing::new(text.chars().filter(|c| !c.is_whitespace()).collect());
+    // Sized up front, so no unwiped copy is left by growing.
+    let mut digits = Zeroizing::new(String::with_capacity(text.len()));
+    digits.extend(text.chars().filter(|c| !c.is_whitespace()));
     if digits.is_empty() {
         bail!("{shown} holds no key");
     }
@@ -461,7 +478,13 @@ fn wipe_into<T: HidTransport>(device: &mut OnlyKey<T>, slot: KeySlot) -> Result<
         KeySlot::Hmac(_) => None,
     };
     if let Some(slot) = labelled {
-        replies.push(device.set_key_label(slot, "")?);
+        let reply = device.set_key_label(slot, "").map_err(|e| {
+            anyhow!(e).context(format!(
+                "the key in {slot} was wiped, but clearing its label failed; `okctl key label \
+                 {slot} \"\"` clears it"
+            ))
+        })?;
+        replies.push(reply);
     }
     Ok(replies)
 }
@@ -711,6 +734,29 @@ mod tests {
         assert!(refuse_hmac_on_newer_firmware(Some("v3.0.4-prodc")).is_ok());
         // A locked token reports no version; the token then answers itself.
         assert!(refuse_hmac_on_newer_firmware(None).is_ok());
+    }
+
+    #[test]
+    fn generated_keys_cannot_be_the_backup_key() {
+        let backup = UsageArgs {
+            backup: true,
+            ..UsageArgs::default()
+        };
+        let err = refuse_generated_backup_key(backup).unwrap_err().to_string();
+        assert!(err.contains("could never be restored"), "{err}");
+        assert!(refuse_generated_backup_key(UsageArgs::default()).is_ok());
+    }
+
+    #[test]
+    fn a_failed_label_after_a_wipe_says_the_key_is_gone() {
+        let mut ok = device(vec![
+            Step::ExpectWrite(encode_report(Opcode::WipePriv, Some(104), Some(0), &[]).unwrap()),
+            Step::Reply(text("Successfully wiped ECC Key")),
+            Step::ExpectWrite(encode_report(Opcode::SetSlot, Some(32), Some(1), &[]).unwrap()),
+            Step::Reply(text("Error writing label")),
+        ]);
+        let err = wipe_into(&mut ok, "ECC4".parse().unwrap()).unwrap_err();
+        assert!(format!("{err:#}").contains("ECC4 was wiped"), "{err:#}");
     }
 
     #[test]

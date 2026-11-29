@@ -87,8 +87,9 @@ pub enum ManageError {
     EmptyKey,
     #[error("RSA key material (p || q) is {0} bytes; expected 256 (RSA-2048) or 512 (RSA-4096)")]
     RsaKeyLength(usize),
-    #[error("{0:?} is not valid base32")]
-    Base32(String),
+    /// Only the position is kept: the text is a secret.
+    #[error("not valid base32: character {position} is not A to Z or 2 to 7")]
+    Base32 { position: usize },
 }
 
 /// One of the twelve button slots of the original OnlyKey: `1a` to `6a`
@@ -420,8 +421,8 @@ pub enum UserInput {
     ButtonPress = 1,
     /// Nothing to confirm. Always accepted for
     /// [`Setting::WebDeriveInput`]; for the other two only by firmware built
-    /// to allow it, which reports `NO_PRESS` in its capabilities, and refused
-    /// with "Error unsupported user input mode" otherwise.
+    /// with `OK_ALLOW_NO_PRESS`, and refused with "Error unsupported user
+    /// input mode" otherwise.
     None = 2,
 }
 
@@ -662,12 +663,16 @@ fn is_empty_slot_error(error: &DeviceError) -> bool {
 pub fn totp_secret_from_base32(s: &str) -> Result<Zeroizing<Vec<u8>>, ManageError> {
     let mut out = Zeroizing::new(Vec::with_capacity(s.len() * 5 / 8));
     let (mut buffer, mut bits) = (0u32, 0u32);
-    for c in s.chars().filter(|c| !c.is_whitespace()) {
+    for (position, c) in s.chars().filter(|c| !c.is_whitespace()).enumerate() {
         let value = match c.to_ascii_uppercase() {
             c @ 'A'..='Z' => c as u32 - 'A' as u32,
             c @ '2'..='7' => c as u32 - '2' as u32 + 26,
             '=' => break,
-            _ => return Err(ManageError::Base32(s.to_owned())),
+            _ => {
+                return Err(ManageError::Base32 {
+                    position: position + 1,
+                });
+            }
         };
         buffer = (buffer << 5) | value;
         bits += 5;

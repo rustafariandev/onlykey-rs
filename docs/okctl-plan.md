@@ -31,7 +31,7 @@ Only the command line is missing. These can move in any order.
 | `wipekey SLOT` | `okctl key wipe SLOT` (done) | `wipe_key` |
 | `setkey ... label` | `okctl key label SLOT TEXT` (done) | `set_key_label` |
 | `idletimeout`, `wipemode`, `keytypespeed`, `ledbrightness`, `keylayout`, `lockbutton`, `hmackeymode`, `sysadminmode`, `touchsense`, `backupkeymode` | `okctl config set NAME VALUE` (done) | `apply_setting`, `Setting` |
-| `touchsense` (challenge modes for PGP, SSH, web derive) | `okctl config set derived-input / stored-input / web-derive-input` (done) | `Setting::DerivedKeyInput`, `StoredKeyInput`, `WebDeriveInput` |
+| `derivedkeymode`, `storedkeymode`, `webderivemode` (and `touchsense`'s challenge modes) | `okctl config set derived-input / stored-input / web-derive-input` (done) | `Setting::DerivedKeyInput`, `StoredKeyInput`, `WebDeriveInput` |
 | `backuppassphrase` | `okctl backup passphrase` (done) | `set_backup_passphrase` |
 | (none; the app's Verify Backup) | `okctl backup verify FILE` (done) | `Backup::parse`, `is_verified`; needs no token |
 
@@ -88,7 +88,7 @@ Also for Phase 2, found while moving `key load`:
 
 1. Done: `okctl status`, `slot list`, `key list`.
 2. Done: `config set`, `key generate / load / wipe / label`, `slot set / wipe`.
-3. `pin set` (done), `backup passphrase`, `backup verify`.
+3. Done: `pin set`, `backup passphrase`, `backup verify`.
 4. Phase 2, then Phase 3 only on request.
 
 ## Open questions

@@ -288,6 +288,8 @@ It cannot be changed back.
 .TP
 .BI type\-speed " speed"
 How fast slots type by default, 1 (slowest) to 10.
+With the second profile active the firmware stores it as button slot 6b's
+own speed instead.
 .TP
 .BI keyboard\-layout " layout"
 Keyboard layout, 1 (US English) to 28, numbered as in the OnlyKey
@@ -315,6 +317,11 @@ challenge (the default), any button press, or nothing.
 .B none
 needs firmware built to allow it; other firmware replies
 "Error unsupported user input mode".
+On such firmware, set
+.B web\-crypt\-policy
+first: until it has been written, the firmware reads
+.B none
+here as the old setting that turns the FIDO2 extension off.
 .TP
 .BR stored\-input " " challenge " | " press " | " none
 The same for stored keys.
@@ -367,7 +374,8 @@ with.
 Like
 .BR "key import" ,
 a restore needs config mode (hold button 6 until it flashes red, then enter
-the PIN), and outside it the token refuses and okctl says so.
+the PIN), or the first session after setting up a new token, and otherwise
+the token refuses and okctl says so.
 The restore writes everything the backup holds (keys, slot fields, settings)
 over what the token has, and leaves the rest; okctl warns and restores only
 if you answer
@@ -483,13 +491,17 @@ is
 or
 .B x\-wing
 (the last two with firmware 3.1.0 or later).
-An ECC key needs one or more of
+An ECC key needs
 .B \-\-sign
 (which okagent needs),
-.B \-\-decrypt
-and
-.BR \-\-backup ,
-which makes it the key that encrypts the token's backups.
+.BR \-\-decrypt ,
+or both.
+.B \-\-backup
+is refused: a backup key made here would exist only on this token, so its
+backups could never be restored to another; load a backup key you keep a
+copy of with
+.BR "key load \-\-backup" ,
+or set a backup passphrase.
 An ML-KEM or X-Wing key only decrypts and takes none of them; okctl prints
 its public key in hex on standard output.
 The token cannot report an ECC key's public key in config mode, so
@@ -509,8 +521,8 @@ as
 would, and prints its public key in
 .I authorized_keys
 form on standard output.
-okctl keeps no copy of the private key, so like a key the token generates it
-cannot be backed up except through the token's own backup.
+okctl keeps no copy of the private key; like a key the token generates, it
+is kept only on the token and in the token's own backups.
 Neither the token nor okctl generates HMAC keys.
 .TP
 .BI "key load " "slot " \-\-type " type file"
@@ -543,13 +555,14 @@ ECC key (an Ed25519 seed or a scalar) and for the seed of an ML-KEM or X-Wing
 key, the primes p || q for RSA (256 bytes for RSA-2048, 512 for RSA-4096), and
 up to 32 bytes for HMAC.
 The key is never taken on the command line, where other users could see it.
-ECC and RSA keys take
-.BR \-\-sign ,
+ECC and RSA keys need one or more of
+.B \-\-sign
+(which okagent needs),
 .B \-\-decrypt
 and
-.B \-\-backup
-as for
-.BR "key generate" .
+.BR \-\-backup ,
+which makes the key the backup key: the token encrypts its backups to it,
+and restoring them needs the same key, so keep a copy.
 An OpenSSH key file goes in with
 .B key import
 instead.
@@ -664,7 +677,8 @@ in
 .B tracing\-subscriber
 EnvFilter form, e.g.
 .BR onlykey_agent=trace ,
-which logs every report sent to and from the token.
+which logs every report received from the token (sent reports, which can
+hold keys and passwords, are not logged).
 .SH EXIT STATUS
 0 on success, 1 on any error, 2 for a usage error.
 .SH EXAMPLES
