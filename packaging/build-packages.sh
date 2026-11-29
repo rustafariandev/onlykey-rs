@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Build okagent packages locally with podman.
+# Build okagent packages (okagent and okctl) locally with podman.
 #
 #   packaging/build-packages.sh deb        # Debian 12 and Ubuntu 22.04 .deb
 #   packaging/build-packages.sh deb debian # one base image only
@@ -169,11 +169,13 @@ case "${1:-all}" in
       fi
       export PATH="$HOME/.cargo/bin:$PATH"
       cargo install cargo-generate-rpm --locked || true
-      cargo build --release --locked -p okagent
+      cargo build --release --locked -p okagent -p okctl
       mkdir -p target/completions
-      target/release/okagent completions bash > target/completions/okagent.bash
-      target/release/okagent completions zsh  > target/completions/_okagent
-      target/release/okagent completions fish > target/completions/okagent.fish
+      for bin in okagent okctl; do
+        target/release/$bin completions bash > target/completions/$bin.bash
+        target/release/$bin completions zsh  > target/completions/_$bin
+        target/release/$bin completions fish > target/completions/$bin.fish
+      done
       cargo generate-rpm -p okagent -o /work/dist/
     '
     ;;

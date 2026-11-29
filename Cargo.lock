@@ -856,6 +856,7 @@ version = "3.0.0"
 dependencies = [
  "anyhow",
  "clap",
+ "clap_complete",
  "onlykey-agent",
  "tracing-subscriber",
  "zeroize",

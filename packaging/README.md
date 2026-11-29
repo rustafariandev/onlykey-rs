@@ -8,12 +8,15 @@ Every Linux package installs the same payload:
 | Path | File |
 | --- | --- |
 | `/usr/bin/okagent` | the agent |
-| `/usr/share/man/man1/okagent.1` | man page |
+| `/usr/bin/okctl` | token management (`okctl backup restore`) |
+| `/usr/share/man/man1/okagent.1`, `okctl.1` | man pages |
 | `/usr/lib/systemd/user/okagent.service` | user unit (shipped, not enabled) |
 | `/usr/lib/udev/rules.d/49-onlykey.rules` | udev rule (or `/etc/udev/rules.d` on EL8) |
-| `.../bash-completion/completions/okagent` | bash completion |
-| `.../zsh/site-functions/_okagent` | zsh completion |
-| `.../fish/vendor_completions.d/okagent.fish` | fish completion |
+| `.../bash-completion/completions/okagent`, `okctl` | bash completion |
+| `.../zsh/site-functions/_okagent`, `_okctl` | zsh completion |
+| `.../fish/vendor_completions.d/okagent.fish`, `okctl.fish` | fish completion |
+
+Both binaries ship in the one `okagent` package.
 
 The `onlykey-agent` library is not packaged; depend on it from git:
 
@@ -95,9 +98,10 @@ ssh-add -L
 
 ## Windows
 
-`packaging/windows/build.ps1` builds `okagent.exe` with the C runtime linked
-statically, so it needs no Visual C++ redistributable, and zips it with
-`install.ps1`, a PowerShell completion script, the README and the license:
+`packaging/windows/build.ps1` builds `okagent.exe` and `okctl.exe` with the C
+runtime linked statically, so they need no Visual C++ redistributable, and
+zips them with `install.ps1`, their PowerShell completion scripts, the README
+and the license:
 
 ```powershell
 powershell -ExecutionPolicy Bypass -File packaging\windows\build.ps1
@@ -110,7 +114,7 @@ The second needs the MSVC ARM64 build tools; releases ship `x86_64` only.
 
 | What | Where |
 | --- | --- |
-| `okagent.exe`, `okagent-completion.ps1`, `install.ps1` | `%LOCALAPPDATA%\Programs\okagent` |
+| `okagent.exe`, `okctl.exe`, their `-completion.ps1` scripts, `install.ps1` | `%LOCALAPPDATA%\Programs\okagent` |
 | that directory | the user `PATH` |
 | `\\.\pipe\okagent-USER` | the user `SSH_AUTH_SOCK` (not with `-NoAuthSock`) |
 | `okagent serve --daemon` at logon | `shell:startup\okagent.lnk` (with `-Autostart`) |

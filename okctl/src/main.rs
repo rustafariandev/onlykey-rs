@@ -5,7 +5,8 @@
 mod backup;
 
 use anyhow::Result;
-use clap::{Parser, Subcommand};
+use clap::{CommandFactory, Parser, Subcommand};
+use std::io::Write;
 use std::process::ExitCode;
 use tracing_subscriber::EnvFilter;
 
@@ -26,6 +27,12 @@ pub enum Cmd {
     /// Backups the OnlyKey made.
     #[command(subcommand)]
     Backup(backup::BackupCmd),
+    /// Print a shell completion script for the given shell.
+    Completions {
+        /// Shell to generate a completion script for.
+        #[arg(value_enum)]
+        shell: clap_complete::Shell,
+    },
 }
 
 fn main() -> ExitCode {
@@ -33,6 +40,7 @@ fn main() -> ExitCode {
     init_logging(cli.verbose);
     let result = match cli.command {
         Cmd::Backup(cmd) => backup::run(cmd),
+        Cmd::Completions { shell } => completions(shell),
     };
     match result {
         Ok(code) => code,
@@ -40,6 +48,18 @@ fn main() -> ExitCode {
             eprintln!("okctl: {e:#}");
             ExitCode::FAILURE
         }
+    }
+}
+
+fn completions(shell: clap_complete::Shell) -> Result<ExitCode> {
+    // Buffered, so a closed stdout (`okctl completions bash | head`) is an
+    // I/O error rather than a panic inside clap_complete.
+    let mut buf = Vec::new();
+    clap_complete::generate(shell, &mut Cli::command(), "okctl", &mut buf);
+    match std::io::stdout().write_all(&buf) {
+        Ok(()) => Ok(ExitCode::SUCCESS),
+        Err(e) if e.kind() == std::io::ErrorKind::BrokenPipe => Ok(ExitCode::SUCCESS),
+        Err(e) => Err(e.into()),
     }
 }
 
@@ -78,7 +98,6 @@ fn confirm(question: &str, yes: bool, refused: &str) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use clap::CommandFactory;
 
     #[test]
     fn the_command_line_is_well_formed() {

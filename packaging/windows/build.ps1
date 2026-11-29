@@ -3,7 +3,7 @@
 #   powershell -ExecutionPolicy Bypass -File packaging\windows\build.ps1
 #   powershell -ExecutionPolicy Bypass -File packaging\windows\build.ps1 -Msi
 #
-# The C runtime is linked statically, so okagent.exe needs no Visual C++
+# The C runtime is linked statically, so okagent.exe and okctl.exe need no Visual C++
 # redistributable. hidapi's Win32 backend talks to hid.dll and setupapi.dll,
 # which every Windows has.
 #
@@ -44,28 +44,31 @@ if (-not (rustup target list --installed | Select-String -SimpleMatch -Pattern $
 $flagsVar = 'CARGO_TARGET_' + ($Target.ToUpper() -replace '-', '_') + '_RUSTFLAGS'
 Set-Item "env:$flagsVar" "$((Get-Item "env:$flagsVar" -ErrorAction SilentlyContinue).Value) -C target-feature=+crt-static".Trim()
 
-Write-Host "building okagent $version for $Target"
-cargo build --release --locked -p okagent --target $Target
+Write-Host "building okagent and okctl $version for $Target"
+cargo build --release --locked -p okagent -p okctl --target $Target
 if ($LASTEXITCODE -ne 0) { throw "cargo build failed ($LASTEXITCODE)" }
 
 try {
     New-Item -ItemType Directory -Force $prefix | Out-Null
     $exe = Join-Path $prefix 'okagent.exe'
     Copy-Item "target\$Target\release\okagent.exe" $exe
+    Copy-Item "target\$Target\release\okctl.exe" $prefix
     Copy-Item README.md, LICENSE, packaging\windows\install.ps1 $prefix
 
     # Running it also checks that the static build starts. An ARM64 build
     # cannot run on an x64 host, so it gets the host build's script, which is
     # the same for every target.
-    $hostExe = $exe
+    $hostDir = $prefix
     if ((rustc -vV | Select-String '^host: (.*)').Matches[0].Groups[1].Value -ne $Target) {
-        cargo build --release --locked -p okagent
+        cargo build --release --locked -p okagent -p okctl
         if ($LASTEXITCODE -ne 0) { throw "cargo build (host) failed ($LASTEXITCODE)" }
-        $hostExe = 'target\release\okagent.exe'
+        $hostDir = 'target\release'
     }
-    $completion = & $hostExe completions powershell
-    if ($LASTEXITCODE -ne 0) { throw "okagent completions failed ($LASTEXITCODE)" }
-    [IO.File]::WriteAllLines((Join-Path $prefix 'okagent-completion.ps1'), [string[]] $completion)
+    foreach ($bin in 'okagent', 'okctl') {
+        $completion = & (Join-Path $hostDir "$bin.exe") completions powershell
+        if ($LASTEXITCODE -ne 0) { throw "$bin completions failed ($LASTEXITCODE)" }
+        [IO.File]::WriteAllLines((Join-Path $prefix "$bin-completion.ps1"), [string[]] $completion)
+    }
 
     New-Item -ItemType Directory -Force $dist | Out-Null
     $zip = Join-Path $dist "$name.zip"

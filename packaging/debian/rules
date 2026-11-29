@@ -12,11 +12,13 @@ override_dh_auto_configure:
 	# cargo has no configure step.
 
 override_dh_auto_build:
-	cargo build --release --locked -p okagent
+	cargo build --release --locked -p okagent -p okctl
 	mkdir -p completions
-	target/release/okagent completions bash > completions/okagent
-	target/release/okagent completions zsh  > completions/_okagent
-	target/release/okagent completions fish > completions/okagent.fish
+	for bin in okagent okctl; do \
+	  target/release/$$bin completions bash > completions/$$bin; \
+	  target/release/$$bin completions zsh  > completions/_$$bin; \
+	  target/release/$$bin completions fish > completions/$$bin.fish; \
+	done
 
 override_dh_auto_test:
 	# Package builds do not run the test suite: the end-to-end tests need
@@ -26,7 +28,7 @@ override_dh_auto_install:
 	# Handled by debian/okagent.install and debian/okagent.manpages.
 
 override_dh_auto_clean:
-	cargo clean -p okagent || true
+	cargo clean -p okagent -p okctl || true
 	rm -rf completions
 
 override_dh_installsystemduser:

@@ -124,7 +124,9 @@ mod tests {
     #[test]
     fn restore_arguments_are_parsed() {
         let cli = Cli::try_parse_from(["okctl", "backup", "restore", "-y", "backup.txt"]).unwrap();
-        let Cmd::Backup(BackupCmd::Restore(args)) = cli.command;
+        let Cmd::Backup(BackupCmd::Restore(args)) = cli.command else {
+            panic!("expected backup restore");
+        };
         assert_eq!(args.file, PathBuf::from("backup.txt"));
         assert!(args.yes);
         assert!(Cli::try_parse_from(["okctl", "backup", "restore"]).is_err());

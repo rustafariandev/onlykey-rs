@@ -7,7 +7,7 @@
 #   packaging/release.sh 0.2.0 --push     # also push the commit and tag
 #
 # Updates Cargo.toml, Cargo.lock, packaging/debian/changelog,
-# packaging/arch/PKGBUILD, packaging/rpm/okagent.spec and the man page header,
+# packaging/arch/PKGBUILD, packaging/rpm/okagent.spec and the man page headers,
 # runs fmt, clippy and the tests, commits, and creates an annotated vX.Y.Z
 # tag. Pushing the tag triggers .github/workflows/release.yml, which builds
 # every package and attaches it to the GitHub release.
@@ -49,7 +49,7 @@ else
   sed -i -E "s/^version = \"$current\"$/version = \"$version\"/" Cargo.toml
   # The internal path dependency pins the library version explicitly.
   sed -i -E "s/(onlykey-agent = \{ path = \"\.\.\", version = )\"$current\"/\1\"$version\"/" \
-    okagent/Cargo.toml
+    okagent/Cargo.toml okctl/Cargo.toml
 
   echo "==> Cargo.lock"
   cargo update --workspace --quiet
@@ -89,6 +89,9 @@ fi
 echo "==> okagent/okagent.1"
 sed -i -E "s/^\.TH OKAGENT 1 \"[^\"]*\" \"okagent [^\"]*\"/.TH OKAGENT 1 \"$(date +%F)\" \"okagent $version\"/" \
   okagent/okagent.1
+echo "==> okctl/okctl.1"
+sed -i -E "s/^\.TH OKCTL 1 \"[^\"]*\" \"okctl [^\"]*\"/.TH OKCTL 1 \"$(date +%F)\" \"okctl $version\"/" \
+  okctl/okctl.1
 
 echo "==> verifying"
 cargo fmt --all -- --check
@@ -96,7 +99,8 @@ cargo clippy --workspace --all-targets -- -D warnings
 cargo test --workspace
 
 echo "==> committing"
-git add Cargo.toml Cargo.lock okagent/Cargo.toml okagent/okagent.1 packaging/debian/changelog \
+git add Cargo.toml Cargo.lock okagent/Cargo.toml okagent/okagent.1 okctl/Cargo.toml okctl/okctl.1 \
+  packaging/debian/changelog \
   packaging/arch/PKGBUILD packaging/rpm/okagent.spec
 git commit -m "Release $tag"
 git tag -a "$tag" -m "okagent $version"

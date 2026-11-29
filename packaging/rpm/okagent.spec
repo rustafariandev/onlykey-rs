@@ -39,6 +39,9 @@ working. It supports ed25519 and nistp256 (derived, or stored in an ECC
 slot) and RSA 2048/4096 (stored in an RSA slot), and can run as an SSH
 agent, wrap ssh and mosh, or serve on a unix socket.
 
+The package also has okctl, which manages the token itself, such as
+restoring a backup the token made.
+
 Note: the build needs Rust 1.85 or newer for edition 2024. Distribution
 toolchains on RHEL are too old, so the release build installs a pinned
 rustup toolchain inside the build environment (see packaging/README.md).
@@ -52,38 +55,49 @@ rustup toolchain inside the build environment (see packaging/README.md).
 if [ -x /usr/local/cargo/bin/cargo ]; then
   export PATH="/usr/local/cargo/bin:$PATH"
 fi
-cargo build --release --locked -p okagent
+cargo build --release --locked -p okagent -p okctl
 mkdir -p completions
-target/release/okagent completions bash > completions/okagent.bash
-target/release/okagent completions zsh  > completions/_okagent
-target/release/okagent completions fish > completions/okagent.fish
+for bin in okagent okctl; do
+  target/release/$bin completions bash > completions/$bin.bash
+  target/release/$bin completions zsh  > completions/_$bin
+  target/release/$bin completions fish > completions/$bin.fish
+done
 
 %install
 install -Dpm 0755 target/release/okagent %{buildroot}%{_bindir}/okagent
+install -Dpm 0755 target/release/okctl %{buildroot}%{_bindir}/okctl
 install -Dpm 0644 okagent/okagent.1 %{buildroot}%{_mandir}/man1/okagent.1
+install -Dpm 0644 okctl/okctl.1 %{buildroot}%{_mandir}/man1/okctl.1
 install -Dpm 0644 README.md %{buildroot}%{_docdir}/%{name}/README.md
 install -Dpm 0644 LICENSE %{buildroot}%{_licensedir}/%{name}/LICENSE
 install -Dpm 0644 packaging/common/okagent.service \
   %{buildroot}%{userunitdir}/okagent.service
 install -Dpm 0644 packaging/common/49-onlykey.rules \
   %{buildroot}%{udevrulesdir}/49-onlykey.rules
-install -Dpm 0644 completions/okagent.bash \
-  %{buildroot}%{completiondir}/okagent
-install -Dpm 0644 completions/_okagent \
-  %{buildroot}%{_datadir}/zsh/site-functions/_okagent
-install -Dpm 0644 completions/okagent.fish \
-  %{buildroot}%{_datadir}/fish/vendor_completions.d/okagent.fish
+for bin in okagent okctl; do
+  install -Dpm 0644 completions/$bin.bash \
+    %{buildroot}%{completiondir}/$bin
+  install -Dpm 0644 completions/_$bin \
+    %{buildroot}%{_datadir}/zsh/site-functions/_$bin
+  install -Dpm 0644 completions/$bin.fish \
+    %{buildroot}%{_datadir}/fish/vendor_completions.d/$bin.fish
+done
 
 %files
 %license %{_licensedir}/%{name}/LICENSE
 %doc %{_docdir}/%{name}/README.md
 %{_bindir}/okagent
+%{_bindir}/okctl
 %{_mandir}/man1/okagent.1*
+%{_mandir}/man1/okctl.1*
 %{userunitdir}/okagent.service
 %{udevrulesdir}/49-onlykey.rules
 %{completiondir}/okagent
 %{_datadir}/zsh/site-functions/_okagent
 %{_datadir}/fish/vendor_completions.d/okagent.fish
+%{completiondir}/okctl
+%{_datadir}/zsh/site-functions/_okctl
+%{_datadir}/fish/vendor_completions.d/okctl.fish
 
 %post
 if [ -x /usr/bin/udevadm ]; then

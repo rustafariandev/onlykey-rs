@@ -3,7 +3,7 @@
 Install okagent for the current user, or remove it again.
 
 .DESCRIPTION
-Copies okagent.exe and its PowerShell completion script to
+Copies okagent.exe and okctl.exe and their PowerShell completion scripts to
 %LOCALAPPDATA%\Programs\okagent, adds that directory to the user PATH and
 sets SSH_AUTH_SOCK for the user to okagent's pipe, \\.\pipe\okagent-USER, so
 every new shell finds the agent. No administrator rights are needed.
@@ -108,7 +108,8 @@ if (Test-Path $shortcut) { $Autostart = $true }
 Stop-InstalledAgent
 New-Item -ItemType Directory -Force $Prefix | Out-Null
 if (-not (Test-SameDir $source $Prefix)) {
-    foreach ($file in 'okagent.exe', 'okagent-completion.ps1', 'install.ps1', 'README.md', 'LICENSE') {
+    foreach ($file in 'okagent.exe', 'okagent-completion.ps1', 'okctl.exe', 'okctl-completion.ps1',
+                      'install.ps1', 'README.md', 'LICENSE') {
         $from = Join-Path $source $file
         if (Test-Path $from) { Copy-Item $from $Prefix -Force }
     }
@@ -158,5 +159,6 @@ Write-Host 'Open a new terminal so it sees the new PATH and SSH_AUTH_SOCK.'
 if (-not $Autostart) {
     Write-Host 'Start the agent with:  okagent serve --daemon | Invoke-Expression'
 }
-Write-Host 'For tab completion, add this line to your $PROFILE:'
+Write-Host 'For tab completion, add these lines to your $PROFILE:'
 Write-Host "  . '$(Join-Path $Prefix 'okagent-completion.ps1')'"
+Write-Host "  . '$(Join-Path $Prefix 'okctl-completion.ps1')'"

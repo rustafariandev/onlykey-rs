@@ -1,6 +1,6 @@
 <?xml version="1.0" encoding="utf-8"?>
 <!--
-  okagent's Windows installer, built by build.ps1 -Msi with WiX 5.
+  okagent's Windows installer (okagent and okctl), built by build.ps1 -Msi with WiX 5.
 
   A per-user package, like install.ps1: no administrator rights, files in
   %LOCALAPPDATA%\Programs\okagent, and the user's PATH and SSH_AUTH_SOCK.
@@ -81,6 +81,14 @@
                      Action="set" System="no" />
         <RemoveFolder Id="RemoveInstallFolder" On="uninstall" />
         <RemoveRegistryKey Root="HKCU" Key="Software\okagent" Action="removeOnUninstall" />
+      </Component>
+      <!-- okctl, added in 3.0.0, in a component of its own so that Program's
+           set of files stays the same. -->
+      <Component Id="Okctl" Guid="E3BD20F9-E96B-4D6E-93C0-CCB2AEC3BEC2">
+        <File Id="okctl.exe" Source="$(Stage)\okctl.exe" />
+        <File Id="okctlCompletion" Source="$(Stage)\okctl-completion.ps1" />
+        <RegistryValue Root="HKCU" Key="Software\okagent\Components" Name="Okctl"
+                       Value="1" KeyPath="yes" />
       </Component>
       <Component Id="AuthSock" Condition="AUTHSOCK = &quot;1&quot;">
         <!-- The pipe ssh-agent-kit names after GetUserNameW, as LogonUser is. -->

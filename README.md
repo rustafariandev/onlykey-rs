@@ -57,10 +57,10 @@ Prebuilt packages and a static binary are published on the
 [releases page](https://github.com/rustafariandev/onlykey-rs/releases): a
 universal `x86_64` musl tarball, a `.deb` for Debian 12+ and Ubuntu 22.04+,
 an `.rpm` for RHEL 8+, and a `.pkg.tar.zst` for Arch. Each installs the
-`okagent` binary (not yet `okctl`), man page, a systemd user unit, the udev rule, and shell completions;
+`okagent` and `okctl` binaries, man pages, a systemd user unit, the udev rule, and shell completions;
 see [`packaging/README.md`](packaging/README.md). For Windows there is an
 `x86_64` MSI, and a zip whose `install.ps1` does the same; see
-[Windows](#windows). `okagent completions SHELL`
+[Windows](#windows). `okagent completions SHELL` (and `okctl completions SHELL`)
 prints a completion script, and `make package-all` builds every package
 locally with podman.
 

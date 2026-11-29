@@ -26,10 +26,12 @@ prepare() {
 build() {
   cd "$srcdir/onlykey-rs-$pkgver"
   export RUSTUP_TOOLCHAIN=stable
-  cargo build --frozen --release -p okagent
-  ./target/release/okagent completions bash > okagent.bash
-  ./target/release/okagent completions zsh  > _okagent
-  ./target/release/okagent completions fish > okagent.fish
+  cargo build --frozen --release -p okagent -p okctl
+  for bin in okagent okctl; do
+    ./target/release/$bin completions bash > $bin.bash
+    ./target/release/$bin completions zsh  > _$bin
+    ./target/release/$bin completions fish > $bin.fish
+  done
 }
 
 check() {
@@ -41,17 +43,21 @@ check() {
 package() {
   cd "$srcdir/onlykey-rs-$pkgver"
   install -Dpm 0755 target/release/okagent "$pkgdir/usr/bin/okagent"
+  install -Dpm 0755 target/release/okctl "$pkgdir/usr/bin/okctl"
   install -Dpm 0644 okagent/okagent.1 "$pkgdir/usr/share/man/man1/okagent.1"
+  install -Dpm 0644 okctl/okctl.1 "$pkgdir/usr/share/man/man1/okctl.1"
   install -Dpm 0644 LICENSE "$pkgdir/usr/share/licenses/$pkgname/LICENSE"
   install -Dpm 0644 README.md "$pkgdir/usr/share/doc/$pkgname/README.md"
   install -Dpm 0644 packaging/common/okagent.service \
     "$pkgdir/usr/lib/systemd/user/okagent.service"
   install -Dpm 0644 packaging/common/49-onlykey.rules \
     "$pkgdir/usr/lib/udev/rules.d/49-onlykey.rules"
-  install -Dpm 0644 okagent.bash \
-    "$pkgdir/usr/share/bash-completion/completions/okagent"
-  install -Dpm 0644 _okagent \
-    "$pkgdir/usr/share/zsh/site-functions/_okagent"
-  install -Dpm 0644 okagent.fish \
-    "$pkgdir/usr/share/fish/vendor_completions.d/okagent.fish"
+  for bin in okagent okctl; do
+    install -Dpm 0644 $bin.bash \
+      "$pkgdir/usr/share/bash-completion/completions/$bin"
+    install -Dpm 0644 _$bin \
+      "$pkgdir/usr/share/zsh/site-functions/_$bin"
+    install -Dpm 0644 $bin.fish \
+      "$pkgdir/usr/share/fish/vendor_completions.d/$bin.fish"
+  done
 }

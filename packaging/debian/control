@@ -26,6 +26,9 @@ Description: SSH agent backed by an OnlyKey hardware token
  an ECC slot) and RSA 2048/4096 (stored in an RSA slot), and can run as
  an SSH agent, wrap ssh and mosh, or serve on a unix socket.
  .
+ The package also has okctl, which manages the token itself, such as
+ restoring a backup the token made.
+ .
  Note: the build needs Rust 1.85 or newer for edition 2024. Distribution
  toolchains on older releases are too old, so the release build installs
  a pinned rustup toolchain inside the build environment.

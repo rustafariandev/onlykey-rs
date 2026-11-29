@@ -26,8 +26,8 @@ if ! rustup target list --installed | grep -qx "$target"; then
   rustup target add "$target"
 fi
 
-echo "building okagent $version for $target" >&2
-cargo build --release --locked -p okagent --target "$target"
+echo "building okagent and okctl $version for $target" >&2
+cargo build --release --locked -p okagent -p okctl --target "$target"
 
 prefix="$stage/$name"
 mkdir -p "$prefix/bin" "$prefix/share/man/man1" \
@@ -39,27 +39,33 @@ mkdir -p "$prefix/bin" "$prefix/share/man/man1" \
   "$prefix/share/udev/rules.d"
 
 install -m 0755 "target/$target/release/okagent" "$prefix/bin/okagent"
+install -m 0755 "target/$target/release/okctl" "$prefix/bin/okctl"
 install -m 0644 okagent/okagent.1 "$prefix/share/man/man1/okagent.1"
+install -m 0644 okctl/okctl.1 "$prefix/share/man/man1/okctl.1"
 install -m 0644 packaging/common/49-onlykey.rules "$prefix/share/udev/rules.d/49-onlykey.rules"
 install -m 0644 packaging/common/okagent.service "$prefix/share/systemd/user/okagent.service"
 install -m 0644 README.md LICENSE "$prefix/share/doc/okagent/"
 
-"$prefix/bin/okagent" completions bash > "$prefix/share/bash-completion/completions/okagent"
-"$prefix/bin/okagent" completions zsh  > "$prefix/share/zsh/site-functions/_okagent"
-"$prefix/bin/okagent" completions fish > "$prefix/share/fish/vendor_completions.d/okagent.fish"
+for bin in okagent okctl; do
+  "$prefix/bin/$bin" completions bash > "$prefix/share/bash-completion/completions/$bin"
+  "$prefix/bin/$bin" completions zsh  > "$prefix/share/zsh/site-functions/_$bin"
+  "$prefix/bin/$bin" completions fish > "$prefix/share/fish/vendor_completions.d/$bin.fish"
+done
 
 cat > "$prefix/install.sh" <<'EOF'
 #!/bin/sh
-# Install okagent into $PREFIX (default /usr/local).
+# Install okagent and okctl into $PREFIX (default /usr/local).
 set -eu
 PREFIX="${PREFIX:-/usr/local}"
 here="$(cd -- "$(dirname -- "$0")" && pwd)"
-install -Dm0755 "$here/bin/okagent" "$PREFIX/bin/okagent"
-install -Dm0644 "$here/share/man/man1/okagent.1" "$PREFIX/share/man/man1/okagent.1"
-install -Dm0644 "$here/share/bash-completion/completions/okagent" "$PREFIX/share/bash-completion/completions/okagent"
-install -Dm0644 "$here/share/zsh/site-functions/_okagent" "$PREFIX/share/zsh/site-functions/_okagent"
-install -Dm0644 "$here/share/fish/vendor_completions.d/okagent.fish" "$PREFIX/share/fish/vendor_completions.d/okagent.fish"
-echo "installed okagent to $PREFIX/bin/okagent"
+for bin in okagent okctl; do
+  install -Dm0755 "$here/bin/$bin" "$PREFIX/bin/$bin"
+  install -Dm0644 "$here/share/man/man1/$bin.1" "$PREFIX/share/man/man1/$bin.1"
+  install -Dm0644 "$here/share/bash-completion/completions/$bin" "$PREFIX/share/bash-completion/completions/$bin"
+  install -Dm0644 "$here/share/zsh/site-functions/_$bin" "$PREFIX/share/zsh/site-functions/_$bin"
+  install -Dm0644 "$here/share/fish/vendor_completions.d/$bin.fish" "$PREFIX/share/fish/vendor_completions.d/$bin.fish"
+done
+echo "installed okagent and okctl to $PREFIX/bin"
 echo "For non-root USB access, copy 49-onlykey.rules to /etc/udev/rules.d/ and run:"
 echo "  sudo udevadm control --reload-rules && sudo udevadm trigger"
 EOF

@@ -77,7 +77,9 @@ depends = "$auto"
 recommends = "libnotify-bin, openssh-client"
 assets = [
     ["target/release/okagent", "usr/bin/", "755"],
+    ["target/release/okctl", "usr/bin/", "755"],
     ["../okagent/okagent.1", "usr/share/man/man1/okagent.1", "644"],
+    ["../okctl/okctl.1", "usr/share/man/man1/okctl.1", "644"],
     ["../README.md", "usr/share/doc/okagent/README.md", "644"],
     ["../packaging/common/okagent.service", "usr/lib/systemd/user/okagent.service", "644"],
     ["../packaging/common/49-onlykey.rules", "usr/lib/udev/rules.d/49-onlykey.rules", "644"],
@@ -95,13 +97,18 @@ url = "https://github.com/rustafariandev/onlykey-rs"
 auto-req = "no"
 assets = [
     { source = "target/release/okagent", dest = "/usr/bin/okagent", mode = "755" },
+    { source = "target/release/okctl", dest = "/usr/bin/okctl", mode = "755" },
     { source = "../okagent/okagent.1", dest = "/usr/share/man/man1/okagent.1", mode = "644", doc = true },
+    { source = "../okctl/okctl.1", dest = "/usr/share/man/man1/okctl.1", mode = "644", doc = true },
     { source = "../README.md", dest = "/usr/share/doc/okagent/README.md", mode = "644", doc = true },
     { source = "../packaging/common/okagent.service", dest = "/usr/lib/systemd/user/okagent.service", mode = "644" },
     { source = "../packaging/common/49-onlykey.rules", dest = "/usr/lib/udev/rules.d/49-onlykey.rules", mode = "644" },
     { source = "target/completions/okagent.bash", dest = "/usr/share/bash-completion/completions/okagent", mode = "644" },
     { source = "target/completions/_okagent", dest = "/usr/share/zsh/site-functions/_okagent", mode = "644" },
     { source = "target/completions/okagent.fish", dest = "/usr/share/fish/vendor_completions.d/okagent.fish", mode = "644" },
+    { source = "target/completions/okctl.bash", dest = "/usr/share/bash-completion/completions/okctl", mode = "644" },
+    { source = "target/completions/_okctl", dest = "/usr/share/zsh/site-functions/_okctl", mode = "644" },
+    { source = "target/completions/okctl.fish", dest = "/usr/share/fish/vendor_completions.d/okctl.fish", mode = "644" },
 ]
 post_install_script = """
 if [ -x /usr/bin/udevadm ]; then
