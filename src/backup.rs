@@ -93,6 +93,7 @@ pub enum BackupKey {
 pub struct Backup {
     data: Vec<u8>,
     key: BackupKey,
+    verified: bool,
 }
 
 impl std::fmt::Debug for Backup {
@@ -100,6 +101,7 @@ impl std::fmt::Debug for Backup {
         f.debug_struct("Backup")
             .field("len", &self.data.len())
             .field("key", &self.key)
+            .field("verified", &self.verified)
             .finish()
     }
 }
@@ -107,33 +109,41 @@ impl std::fmt::Debug for Backup {
 impl Backup {
     /// Read a backup as the token typed it. Lines of base64 hold the data;
     /// blank lines and the lines that start with `--` (the BEGIN and END
-    /// lines and the hash) are skipped, as the OnlyKey app does. A hash
-    /// line, if there is one, must match the data.
+    /// lines and the hash) are skipped, as the OnlyKey app does. Only the
+    /// first block from `-----BEGIN ONLYKEY BACKUP-----` to the END line
+    /// after it is read, so text typed around it, or a repeated END line,
+    /// does not count. A hash line, if there is one, must match the data;
+    /// [`Backup::is_verified`] says whether there was one.
     pub fn parse(text: &str) -> Result<Self, BackupError> {
         let mut data = Vec::new();
         let mut lines = Vec::new();
         let mut hash = None;
-        for (number, line) in text.lines().enumerate() {
+        let (offset, block) = backup_block(text);
+        let first_line = text[..offset].lines().count();
+        for (number, line) in block.lines().enumerate() {
+            let number = first_line + number + 1;
             let line = line.trim();
             if line.is_empty() || line.starts_with("-----") {
                 continue;
             }
             if let Some(encoded) = line.strip_prefix("--") {
-                hash = Some(
-                    Base64::decode_vec(encoded).map_err(|_| BackupError::NotBase64(number + 1))?,
-                );
+                hash =
+                    Some(Base64::decode_vec(encoded).map_err(|_| BackupError::NotBase64(number))?);
                 continue;
             }
-            let bytes = Base64::decode_vec(line).map_err(|_| BackupError::NotBase64(number + 1))?;
+            let bytes = Base64::decode_vec(line).map_err(|_| BackupError::NotBase64(number))?;
             data.extend_from_slice(&bytes);
             lines.push(bytes);
         }
-        if let Some(hash) = hash
-            && !hash_matches(&lines, &hash)
-        {
-            return Err(BackupError::HashMismatch);
-        }
-        Self::from_bytes(data)
+        let verified = match hash {
+            Some(hash) if hash_matches(&lines, &hash) => true,
+            Some(_) => return Err(BackupError::HashMismatch),
+            None => false,
+        };
+        Ok(Backup {
+            verified,
+            ..Self::from_bytes(data)?
+        })
     }
 
     /// A backup from its decoded bytes.
@@ -165,7 +175,18 @@ impl Backup {
         if data.len() <= trailer {
             return Err(BackupError::UnknownKeyType);
         }
-        Ok(Backup { data, key })
+        Ok(Backup {
+            data,
+            key,
+            verified: false,
+        })
+    }
+
+    /// Whether the backup text ended in the token's hash of its data, and
+    /// it matched. Backups from older firmware carry no hash, so nothing
+    /// shows whether they arrived whole.
+    pub fn is_verified(&self) -> bool {
+        self.verified
     }
 
     /// The kind of key the backup was encrypted to.
@@ -176,6 +197,23 @@ impl Backup {
     /// The bytes sent to the token.
     pub fn as_bytes(&self) -> &[u8] {
         &self.data
+    }
+}
+
+const BACKUP_BEGIN: &str = "-----BEGIN ONLYKEY BACKUP-----";
+const BACKUP_END: &str = "-----END ONLYKEY BACKUP-----";
+
+/// The first backup block in `text` and where it starts: from the BEGIN
+/// line through the END line after it, to the end if there is none, or all
+/// of `text` if it has no BEGIN line.
+fn backup_block(text: &str) -> (usize, &str) {
+    let Some(start) = text.find(BACKUP_BEGIN) else {
+        return (0, text);
+    };
+    let block = &text[start..];
+    match block.find(BACKUP_END) {
+        Some(end) => (start, &block[..end + BACKUP_END.len()]),
+        None => (start, block),
     }
 }
 
@@ -417,6 +455,36 @@ mod tests {
             Err(BackupError::NotBase64(2))
         );
         assert_eq!(Backup::parse(""), Err(BackupError::Empty));
+    }
+
+    /// Like the OnlyKey app's extractBackupBlock: text around the block,
+    /// and END lines repeated after it, are not backup data.
+    #[test]
+    fn only_the_first_backup_block_is_read() {
+        let data = ecc_backup(100);
+        let block = backup_text(&data);
+        let junk = "U=\n-----END ONLYKEY BACKUP-----\nU=\n-----END ONLYKEY BACKUP-----\n";
+        let typed = format!("my OnlyKey, 2026-11-29\n\n{block}{junk}");
+        let backup = Backup::parse(&typed).unwrap();
+        assert_eq!(backup.as_bytes(), &data[..]);
+        assert!(backup.is_verified());
+        // Line numbers still count from the start of the text.
+        let bad = format!("notes\n{}", block.replacen('\n', "\nnot base64!\n", 1));
+        assert_eq!(Backup::parse(&bad), Err(BackupError::NotBase64(3)));
+    }
+
+    #[test]
+    fn a_backup_without_a_hash_is_read_but_not_verified() {
+        let text = backup_text(&ecc_backup(100));
+        let unhashed: String = text
+            .lines()
+            .filter(|line| !line.starts_with("--") || line.starts_with("-----"))
+            .map(|line| format!("{line}\n"))
+            .collect();
+        let backup = Backup::parse(&unhashed).unwrap();
+        assert_eq!(backup.as_bytes(), Backup::parse(&text).unwrap().as_bytes());
+        assert!(!backup.is_verified());
+        assert!(!Backup::from_bytes(ecc_backup(100)).unwrap().is_verified());
     }
 
     #[test]
