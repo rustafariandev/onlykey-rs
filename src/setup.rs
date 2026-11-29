@@ -524,14 +524,24 @@ mod tests {
     /// that ends other multi-reply requests; every reply must still be read.
     #[test]
     fn each_pin_is_confirmed_even_after_a_pause() {
-        // Longer than `gap` (20 ms), shorter than `sign` (50 ms).
-        let pause = Step::Pause(Duration::from_millis(35));
+        // Far longer than `gap`, far shorter than `sign`: CI runners' timers
+        // can run tens of milliseconds late.
+        let pause = Step::Pause(Duration::from_millis(150));
         let mut steps = vec![Step::ExpectWrite(all_pins_request(&ALL_PINS))];
         for _ in 0..3 {
             steps.push(pause.clone());
             steps.push(Step::Reply(text("Successfully set PIN")));
         }
-        let mut ok = device(DeviceStatus::Uninitialized, steps);
+        let timeouts = Timeouts {
+            sign: Duration::from_secs(2),
+            gap: Duration::from_millis(20),
+            ..*device(DeviceStatus::Uninitialized, vec![]).timeouts()
+        };
+        let mut ok = OnlyKey::from_parts(
+            ScriptedTransport::new(steps),
+            DeviceStatus::Uninitialized,
+            timeouts,
+        );
         ok.set_pins(&ALL_PINS).unwrap();
         ok.into_transport().assert_done();
     }

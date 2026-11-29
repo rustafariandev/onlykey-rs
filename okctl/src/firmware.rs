@@ -680,10 +680,10 @@ mod tests {
         assert_eq!(
             rules,
             UdevRules::Missing {
-                onlykey: vec![root.path().join("etc/49-onlykey.rules")],
+                onlykey: vec![root.path().join("etc").join("49-onlykey.rules")],
                 hidden: vec![(
-                    root.path().join("usr/49-onlykey.rules"),
-                    root.path().join("etc/49-onlykey.rules")
+                    root.path().join("usr").join("49-onlykey.rules"),
+                    root.path().join("etc").join("49-onlykey.rules")
                 )],
             }
         );
@@ -697,7 +697,7 @@ mod tests {
         assert_eq!(
             rules,
             UdevRules::Missing {
-                onlykey: vec![root.path().join("etc/41-onlykey.rules")],
+                onlykey: vec![root.path().join("etc").join("41-onlykey.rules")],
                 hidden: vec![],
             }
         );
@@ -722,8 +722,8 @@ mod tests {
             ),
         ]);
         let err = check_udev_rules(rules).unwrap_err().to_string();
-        let etc = root.path().join("etc/49-onlykey.rules");
-        let usr = root.path().join("usr/49-onlykey.rules");
+        let etc = root.path().join("etc").join("49-onlykey.rules");
+        let usr = root.path().join("usr").join("49-onlykey.rules");
         assert!(err.contains(firmware::BOOTLOADER_UDEV_RULE), "{err}");
         assert!(
             err.contains(&format!("sudo cp {} {}", usr.display(), etc.display())),
@@ -734,7 +734,7 @@ mod tests {
 
         let (rules, root) = rules_of(&[("etc", "49-onlykey.rules", OLD_RULES)]);
         let err = check_udev_rules(rules).unwrap_err().to_string();
-        let etc = root.path().join("etc/49-onlykey.rules");
+        let etc = root.path().join("etc").join("49-onlykey.rules");
         assert!(
             err.contains(&format!("Add this line to {}", etc.display())),
             "{err}"
