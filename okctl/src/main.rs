@@ -3,6 +3,7 @@
 //! act on.
 
 mod backup;
+mod config;
 mod key;
 mod slot;
 
@@ -32,6 +33,9 @@ pub enum Cmd {
     /// Backups the OnlyKey made.
     #[command(subcommand)]
     Backup(backup::BackupCmd),
+    /// The token's device-wide settings.
+    #[command(subcommand)]
+    Config(config::ConfigCmd),
     /// The keys in the OnlyKey's RSA and ECC slots.
     #[command(subcommand)]
     Key(key::KeyCmd),
@@ -52,6 +56,7 @@ fn main() -> ExitCode {
     let result = match cli.command {
         Cmd::Status => status(),
         Cmd::Backup(cmd) => backup::run(cmd),
+        Cmd::Config(cmd) => config::run(cmd),
         Cmd::Key(cmd) => key::run(cmd),
         Cmd::Slot(cmd) => slot::run(cmd),
         Cmd::Completions { shell } => completions(shell),

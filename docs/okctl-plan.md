@@ -8,7 +8,7 @@ Commands move one at a time, each in its own commit with its tests.
 Done so far: `okctl backup restore` (from `okagent restore`),
 `okctl key import` (from `okagent import`), `okctl status` (from
 `okagent status`), `okctl key list` (from `okagent slots`) and
-`okctl slot list`.
+`okctl slot list` and `okctl config set`.
 
 ## The command map
 
@@ -31,8 +31,8 @@ Only the command line is missing. These can move in any order.
 | `genkey` | `okctl key generate SLOT --type TYPE [--usage ...]` | `generate_ecc_key`, `generate_kem_key` |
 | `wipekey SLOT` | `okctl key wipe SLOT` | `wipe_key` |
 | `setkey ... label` | `okctl key label SLOT TEXT` | `set_key_label` |
-| `idletimeout`, `wipemode`, `keytypespeed`, `ledbrightness`, `keylayout`, `lockbutton`, `hmackeymode`, `sysadminmode`, `touchsense`, `backupkeymode` | `okctl config set NAME VALUE` | `apply_setting`, `Setting` |
-| `touchsense` (challenge modes for PGP, SSH, web derive) | `okctl config set derived-input / stored-input / web-derive-input` | `Setting::DerivedKeyInput`, `StoredKeyInput`, `WebDeriveInput` |
+| `idletimeout`, `wipemode`, `keytypespeed`, `ledbrightness`, `keylayout`, `lockbutton`, `hmackeymode`, `sysadminmode`, `touchsense`, `backupkeymode` | `okctl config set NAME VALUE` (done) | `apply_setting`, `Setting` |
+| `touchsense` (challenge modes for PGP, SSH, web derive) | `okctl config set derived-input / stored-input / web-derive-input` (done) | `Setting::DerivedKeyInput`, `StoredKeyInput`, `WebDeriveInput` |
 | `backuppassphrase` | `okctl backup passphrase` | `set_backup_passphrase` |
 | (none; the app's Verify Backup) | `okctl backup verify FILE` | `Backup::parse`, `is_verified`; needs no token |
 
@@ -41,8 +41,8 @@ Only the command line is missing. These can move in any order.
 | onlykey-cli | okctl | Missing |
 | --- | --- | --- |
 | `capabilities` | `okctl status --capabilities` | parsing the OKGETLABELS `c` report (magic 202, flags NO_PRESS, DEBUG, DUO, PQC, HKDF_V2) |
-| `webcryptpolicy 0-3` | `okctl config set web-crypt-policy` | `Setting` variant for field 31 |
-| `backupkeymode 0` (unlock) | `okctl config set backup-key-mode` | `Setting::LockBackupKey` only sends 1 |
+| `webcryptpolicy 0-2` | `okctl config set web-crypt-policy` (done) | added `Setting::WebCryptPolicy` |
+| `backupkeymode 0` (unlock) | `okctl config set backup-key unlocked` (done) | added `Setting::PermitBackupKeyChanges` |
 | `decryptpqc`, `loadpqc` | `okctl kem decapsulate / load` | the library has these; okctl needs file formats for keys and ciphertexts |
 | `wink`, `ping`, `rng` | `okctl fido wink / ping`, `okctl rng` | CTAPHID WINK and PING, and the OnlyKey RNG request |
 | `credential` (list, delete) | `okctl fido credential list / delete` | `credman::enumerate` exists; deleting does not |
@@ -80,7 +80,7 @@ Only the command line is missing. These can move in any order.
 ## Order
 
 1. Done: `okctl status`, `slot list`, `key list`.
-2. `config set`, `key generate / load / wipe / label`, `slot set / wipe`.
+2. `config set` (done); next `key generate / load / wipe / label`, `slot set / wipe`.
 3. `pin set`, `backup passphrase`, `backup verify`.
 4. Phase 2, then Phase 3 only on request.
 
@@ -89,7 +89,8 @@ Only the command line is missing. These can move in any order.
 - Decided: `okagent status` and `okagent slots` moved to okctl
   (`okctl status`, `okctl key list`). `okagent devices` stays, since it
   lists the FIDO keys `--fido-device` chooses between.
-- Should `okctl config set` take onlykey-cli's numbers (`wipemode 2`) or
-  names (`wipe-mode full`)? Names are clearer; numbers match the docs at
-  docs.crp.to.
+- Decided: `okctl config set` takes names (`wipe-mode full`), not
+  onlykey-cli's numbers. Value 3 of `webcryptpolicy` (both bits) is left
+  out; the second-profile mode is left to first-use setup, since the token
+  does not answer when it is set.
 - Does okctl need a `--device PATH` to choose between several OnlyKeys?

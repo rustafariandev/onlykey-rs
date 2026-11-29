@@ -19,6 +19,12 @@ okctl \- set up and manage an OnlyKey hardware token
 .YS
 .SY okctl
 .RI [ options ]
+.B config set
+.RB [ \-y ]
+.I name value
+.YS
+.SY okctl
+.RI [ options ]
 .B backup restore
 .RB [ \-y ]
 .I file
@@ -127,6 +133,88 @@ it flashes red once for each empty slot, as it does whenever an empty slot is
 asked for its key, and okctl says so on standard error before asking; the
 firmware offers no other way to tell an empty slot from a full one, so naming
 the slots of interest avoids asking the rest.
+.TP
+.BI "config set " "name value"
+Change one of the token's settings.
+Most need config mode (hold button 6 until it flashes red, then enter the
+PIN); the token refuses the others outside it, and okctl reports the
+token's reply either way.
+The token cannot report its settings, so there is no way to read them back.
+The settings and their values:
+.RS
+.TP
+.BR idle\-timeout " \fIminutes\fR | " off
+Minutes of inactivity, 1 to 255, before the token locks.
+.TP
+.BR wipe\-mode " " sensitive\-data " | " full
+What a factory wipe erases: slots and keys (the default), or the firmware
+too, after which new firmware must be loaded.
+Only before the first PIN is set;
+.B full
+also in config mode.
+It cannot be changed back.
+.TP
+.BI type\-speed " speed"
+How fast slots type by default, 1 (slowest) to 10.
+.TP
+.BI keyboard\-layout " layout"
+Keyboard layout, 1 (US English) to 28, numbered as in the OnlyKey
+documentation.
+.TP
+.BI led\-brightness " level"
+LED brightness, 1 to 10.
+.TP
+.BI touch\-sense " level"
+Touch sensitivity, 2 (most sensitive) to 100; below 5 is not advised.
+.TP
+.BR lock\-button " \fIslot\fR | " none
+The button slot, 1a to 6b, that locks the token.
+.TP
+.BR hmac\-press " " on " | " off
+Whether HMAC challenge-response needs a button press.
+.TP
+.BR sysadmin\-mode " " on " | " off
+Let slots type modifier keys; while it is on, slot fields can only be
+changed in config mode.
+.TP
+.BR derived\-input " " challenge " | " press " | " none
+How derived keys, okagent's default, confirm a request: the 3-digit
+challenge (the default), any button press, or nothing.
+.B none
+needs firmware built to allow it; other firmware replies
+"Error unsupported user input mode".
+.TP
+.BR stored\-input " " challenge " | " press " | " none
+The same for stored keys.
+.TP
+.BR web\-derive\-input " " press " | " challenge " | " none
+The same for the keys web apps derive over FIDO2 and the derived X-Wing key;
+button press is the default.
+.TP
+.BR backup\-key " " unlocked " | " locked
+Whether the backup key can be replaced.
+.B locked
+cannot be undone short of a factory reset;
+.B unlocked
+is the default and can only be set before the first PIN is set.
+.TP
+.BR web\-crypt\-policy " " derived\-only " | " allow\-stored\-pgp " | " disabled
+Which keys web apps may use over FIDO2: only the keys the token derives for
+them, also the stored keys for PGP (the default), or none.
+Firmware 3.1.0 or later.
+.RE
+.IP
+Names and values may be given in any case.
+For
+.B backup\-key locked
+and
+.B wipe\-mode full
+okctl explains what cannot be undone and asks first;
+.B \-y
+.RB ( \-\-yes )
+skips the question.
+The second-profile mode is not here: it can only be chosen when the token
+is first set up.
 .TP
 .BI "backup restore " file
 Restore a backup onto the token, as the OnlyKey app's Restore tab does.
@@ -267,6 +355,15 @@ which logs every report sent to and from the token.
 .SH EXIT STATUS
 0 on success, 1 on any error, 2 for a usage error.
 .SH EXAMPLES
+Confirm derived keys with a single button press instead of the challenge, in
+config mode:
+.PP
+.RS
+.EX
+okctl config set derived\-input press
+.EE
+.RE
+.PP
 Put an existing SSH key into slot ECC3, in config mode:
 .PP
 .RS

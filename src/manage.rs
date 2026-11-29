@@ -418,6 +418,11 @@ pub enum UserInput {
     ChallengeCode = 0,
     /// Any button press confirms.
     ButtonPress = 1,
+    /// Nothing to confirm. Always accepted for
+    /// [`Setting::WebDeriveInput`]; for the other two only by firmware built
+    /// to allow it, which reports `NO_PRESS` in its capabilities, and refused
+    /// with "Error unsupported user input mode" otherwise.
+    None = 2,
 }
 
 /// What a factory wipe erases; see [`Setting::WipeMode`].
@@ -438,6 +443,20 @@ pub enum SecondProfile {
     PlausibleDeniability = 2,
 }
 
+/// Which web apps may use the token's keys over FIDO2; see
+/// [`Setting::WebCryptPolicy`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[repr(u8)]
+pub enum WebCryptPolicy {
+    /// Only keys the token derives for the web app.
+    DerivedOnly = 0,
+    /// Also the stored keys, for PGP (the firmware's behaviour until the
+    /// policy is first written, as in v3.0.4).
+    AllowStoredPgp = 1,
+    /// None: the FIDO2 extension that serves them is off.
+    Disabled = 2,
+}
+
 /// A device-wide setting. Several can only be changed in config mode, and
 /// [`Setting::WipeMode`], [`Setting::SecondProfile`] and locking the backup
 /// key only during first-use setup or not at all afterwards.
@@ -454,6 +473,9 @@ pub enum Setting {
     /// Lock the backup key so it cannot be replaced. This cannot be undone
     /// short of a factory reset.
     LockBackupKey,
+    /// Let the backup key be replaced later (the default). Only accepted
+    /// before the first PIN is set.
+    PermitBackupKeyChanges,
     DerivedKeyInput(UserInput),
     StoredKeyInput(UserInput),
     /// How the user confirms a request for a key the token derives from its
@@ -474,6 +496,9 @@ pub enum Setting {
     /// Touch sensitivity, 2 (most sensitive) to 100. The OnlyKey
     /// documentation advises against values below 5.
     TouchSense(u8),
+    /// Which web apps may use the token's keys over FIDO2. Firmware 3.1.0
+    /// or later.
+    WebCryptPolicy(WebCryptPolicy),
 }
 
 impl Setting {
@@ -486,6 +511,7 @@ impl Setting {
             Setting::TypeSpeed(speed) => (0, 13, in_range("typing speed", speed, 1, 10)?),
             Setting::KeyboardLayout(layout) => (1, 14, in_range("keyboard layout", layout, 1, 28)?),
             Setting::LockBackupKey => (1, 20, 1),
+            Setting::PermitBackupKeyChanges => (1, 20, 0),
             Setting::DerivedKeyInput(input) => (1, 21, input as u8),
             Setting::StoredKeyInput(input) => (1, 22, input as u8),
             Setting::SecondProfile(mode) => (1, 23, mode as u8),
@@ -495,6 +521,7 @@ impl Setting {
             Setting::SysadminMode(on) => (1, 27, u8::from(on)),
             Setting::TouchSense(level) => (1, 28, in_range("touch sensitivity", level, 2, 100)?),
             Setting::WebDeriveInput(input) => (1, 30, input as u8),
+            Setting::WebCryptPolicy(policy) => (1, 31, policy as u8),
         })
     }
 }
@@ -1079,6 +1106,50 @@ mod tests {
             ok.apply_setting(Setting::WebDeriveInput(UserInput::ChallengeCode)),
             Err(DeviceError::ConfigModeRequired)
         ));
+        ok.into_transport().assert_done();
+    }
+
+    /// The values onlykey 1.3.1 sends that the first settings goldens lacked.
+    #[test]
+    fn newer_setting_values_match_python() {
+        let g = crate::goldens::load();
+        let cases = [
+            ("webderivemode_2", Setting::WebDeriveInput(UserInput::None)),
+            (
+                "sshchallengemode_2",
+                Setting::DerivedKeyInput(UserInput::None),
+            ),
+            (
+                "pgpchallengemode_2",
+                Setting::StoredKeyInput(UserInput::None),
+            ),
+            (
+                "webcryptpolicy_0",
+                Setting::WebCryptPolicy(WebCryptPolicy::DerivedOnly),
+            ),
+            (
+                "webcryptpolicy_1",
+                Setting::WebCryptPolicy(WebCryptPolicy::AllowStoredPgp),
+            ),
+            (
+                "webcryptpolicy_2",
+                Setting::WebCryptPolicy(WebCryptPolicy::Disabled),
+            ),
+            ("backupkeymode_0", Setting::PermitBackupKeyChanges),
+        ];
+        let mut steps = Vec::new();
+        for (name, _) in cases {
+            steps.extend(crate::goldens::writes(&g["settings_frames"][name]));
+            steps.push(Step::Reply(text("Successfully set it")));
+        }
+        let mut ok = device(steps);
+        for (name, setting) in cases {
+            assert_eq!(
+                ok.apply_setting(setting).unwrap(),
+                "Successfully set it",
+                "{name}"
+            );
+        }
         ok.into_transport().assert_done();
     }
 

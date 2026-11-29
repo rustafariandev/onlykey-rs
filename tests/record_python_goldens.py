@@ -24,7 +24,9 @@ Keys written:
   restore           a synthetic backup, its parsed bytes, and the reports
                     of restore_from_backup and set_backup_passphrase
   pin_frames        the bare PIN requests `onlykey-cli init` sends
-  settings_frames   setslot reports for settings onlykey 1.2.10 lacked
+  settings_frames   setslot reports for settings onlykey 1.2.10 lacked:
+                    web derive and web crypt modes, input mode none,
+                    and backup key mode 0
 
 Left out on purpose:
   - KEM key generation and the stored KEM public key request. The age
@@ -230,11 +232,25 @@ def record_pins():
 
 def record_settings():
     from onlykey.client import MessageField
+    from onlykey.cli import WEBCRYPTPOLICY_FIELD
     frames = {}
-    for value in (0, 1):
+    for value in (0, 1, 2):
         ok = client()
         ok.setslot(1, MessageField.WEBDERIVEMODE, value)
         frames[f"webderivemode_{value}"] = ok._hid.writes
+        ok = client()
+        ok.setslot(1, WEBCRYPTPOLICY_FIELD, value)
+        frames[f"webcryptpolicy_{value}"] = ok._hid.writes
+    # `onlykey-cli touchsense` sets the PGP and SSH challenge modes, the
+    # firmware's derived (21) and stored (22) key modes, to "none".
+    for name, field in [("sshchallengemode_2", MessageField.SSHCHALENGEMODE),
+                        ("pgpchallengemode_2", MessageField.PGPCHALENGEMODE)]:
+        ok = client()
+        ok.setslot(1, field, 2)
+        frames[name] = ok._hid.writes
+    ok = client()
+    ok.setslot(1, MessageField.BACKUPMODE, 0)
+    frames["backupkeymode_0"] = ok._hid.writes
     return frames
 
 
