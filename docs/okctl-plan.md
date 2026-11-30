@@ -87,6 +87,50 @@ Also for Phase 2, found while moving `key load`:
   against a scripted token (with Python goldens where a request is new), and
   a simulator run when the request changes the token.
 
+## Simulator tests on Linux and macOS
+
+The simulator tests (`tests/simulator.rs`, `tests/simulator_pqc.rs`,
+`okctl/tests/simulator.rs`, `okctl/tests/simulator_fido.rs`) run in CI on
+both Linux and macOS, against a pinned onlykey-simulator commit
+(`SIMULATOR_REF` in `.github/workflows/ci.yml`; CI runs all but the PQC
+test).
+
+- **Linux** attaches the simulator through UHID, and the tests reach it
+  through hidapi like a real OnlyKey.
+- **macOS** cannot attach it as a HID device (`IOHIDUserDevice` needs an
+  entitlement Apple grants), so there the tests use the simulator's socket
+  backend. The `sim-socket` feature (library and okctl, Unix only, never in
+  release builds) adds a transport for it: while `ONLYKEY_SIM_SOCKET` names
+  the socket, `list_devices` lists only the simulated OnlyKey and FIDO
+  interfaces, and the `HidapiTransport` openers connect to the socket,
+  feature reports included. Run them with `ONLYKEY_SIM_BACKEND=socket` and
+  `--features sim-socket`.
+- **What macOS CI does not cover**: hidapi itself. Device matching and the
+  keyboard-interface permission that HMAC key writes may need still need a
+  real OnlyKey on a Mac.
+
+The simulator changes this took (onlykey-simulator `3fb8102` to
+`6730b2f`):
+
+- The socket backend is a stream socket with a 2-byte length before each
+  message, since macOS has no `SOCK_SEQPACKET` Unix sockets
+  (`tools/okclient.py` speaks it too).
+- macOS ports: only the socket backend is built there; Homebrew GCC; flash
+  mapped at `0x200000000000`; `Time.h` searched only for `#include "..."`
+  (case-insensitive file system); `usb_desc.c` built without weak aliases,
+  which Mach-O lacks.
+- Short sleeps overshoot by milliseconds on a macOS runner, which made the
+  firmware several times slower. There the simulator sleeps to within 2 ms
+  of each deadline and spins the rest: start-up fell from 5-10 s to 2-3 s
+  (1.5 s on Linux).
+- The simulator logs `firmware ready` when start-up is over and
+  `unlocked: USB input wiped` when an unlock is. The test fixture waits for
+  those instead of fixed times: buttons do nothing before the first, and
+  the firmware drops requests that arrive before the second.
+
+The simulator serves one connection at a time, so a test cannot hold the
+OnlyKey and FIDO interfaces open together; none does.
+
 ## Order
 
 1. Done: `okctl status`, `slot list`, `key list`.
