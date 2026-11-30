@@ -4,9 +4,19 @@
 //!
 //! [`start`] returns `None`, and the test skips, unless `ONLYKEY_SIM` names
 //! the `onlykey-sim` binary. `ONLYKEY_SIM_BACKEND` picks its backend: `uhid`
-//! (the default; needs `scripts/uhid-setup.sh` once) or `gadget` (needs
-//! `scripts/gadget-setup.sh` once per boot). It refuses to run while another
-//! OnlyKey is attached, since a test could not tell the two apart.
+//! (the default; needs `scripts/uhid-setup.sh` once), `gadget` (needs
+//! `scripts/gadget-setup.sh` once per boot) or `socket`, the only one on
+//! macOS. `socket` needs the tests built with the `sim-socket` feature and
+//! `ONLYKEY_SIM_SOCKET` set to the socket's path, which the simulator then
+//! listens on and the library (and okctl) connect to instead of hidapi:
+//!
+//! ```sh
+//! ONLYKEY_SIM=... ONLYKEY_SIM_BACKEND=socket ONLYKEY_SIM_SOCKET=/tmp/oksim.sock \
+//!     cargo test --features sim-socket --test simulator -- --nocapture
+//! ```
+//!
+//! It refuses to run while another OnlyKey is attached, since a test could
+//! not tell the two apart.
 
 use onlykey_agent::setup::{PinKind, PinPrompt};
 use onlykey_agent::transport::{DeviceKind, HidapiTransport, list_devices};
@@ -39,6 +49,22 @@ pub fn start(name: &str) -> Option<Sim> {
         return None;
     };
     let backend = std::env::var("ONLYKEY_SIM_BACKEND").unwrap_or_else(|_| "uhid".into());
+    if backend == "socket" {
+        assert!(
+            SIM_SOCKET_BUILT,
+            "ONLYKEY_SIM_BACKEND=socket needs the tests built with --features sim-socket"
+        );
+        assert!(
+            socket().is_some(),
+            "ONLYKEY_SIM_BACKEND=socket needs ONLYKEY_SIM_SOCKET set to the socket's path"
+        );
+    } else {
+        assert!(
+            socket().is_none(),
+            "ONLYKEY_SIM_SOCKET is set, but ONLYKEY_SIM_BACKEND is {backend}, not socket"
+        );
+    }
+    remove_stale_socket();
     assert!(
         !onlykey_attached(),
         "an OnlyKey is already attached; unplug it (or stop the simulator) first"
@@ -76,9 +102,12 @@ impl Sim {
             .append(true)
             .open(self.state.join("sim.log"))
             .unwrap();
-        let mut child = Command::new(&self.binary)
-            .args(["-b", &self.backend, "-s"])
-            .arg(&self.state)
+        let mut command = Command::new(&self.binary);
+        command.args(["-b", &self.backend, "-s"]).arg(&self.state);
+        if let Some(socket) = socket() {
+            command.arg("--socket").arg(socket);
+        }
+        let mut child = command
             .stdin(Stdio::piped())
             .stdout(log.try_clone().unwrap())
             .stderr(log)
@@ -99,7 +128,11 @@ impl Sim {
             return;
         };
         if let Some(stdin) = self.stdin.take() {
-            press(&stdin, "quit");
+            // Not press(): a simulator that died has closed its stdin, and a
+            // panic here, often in a drop while a test is already failing,
+            // would abort the test run.
+            let mut stdin = stdin.lock().unwrap_or_else(|p| p.into_inner());
+            let _ = writeln!(stdin, "quit").and_then(|()| stdin.flush());
         }
         let deadline = Instant::now() + Duration::from_secs(10);
         while child.try_wait().unwrap().is_none() && Instant::now() < deadline {
@@ -107,6 +140,7 @@ impl Sim {
         }
         let _ = child.kill();
         let _ = child.wait();
+        remove_stale_socket();
         wait_until(
             "the simulated OnlyKey to go",
             Duration::from_secs(10),
@@ -179,6 +213,28 @@ impl Sim {
 impl Drop for Sim {
     fn drop(&mut self) {
         self.stop();
+    }
+}
+
+/// Whether the library was built to reach the simulator's socket. A
+/// `static`, so the check above is not a constant assertion.
+static SIM_SOCKET_BUILT: bool = cfg!(feature = "sim-socket");
+
+/// The socket `ONLYKEY_SIM_SOCKET` names, for the socket backend.
+fn socket() -> Option<PathBuf> {
+    std::env::var_os("ONLYKEY_SIM_SOCKET")
+        .filter(|p| !p.is_empty())
+        .map(PathBuf::from)
+}
+
+/// Remove the socket a simulator that was killed (or died) left behind,
+/// which would otherwise list as an attached OnlyKey.
+fn remove_stale_socket() {
+    #[cfg(unix)]
+    if let Some(socket) = socket()
+        && std::os::unix::net::UnixStream::connect(&socket).is_err()
+    {
+        let _ = std::fs::remove_file(&socket);
     }
 }
 

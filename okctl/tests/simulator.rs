@@ -9,7 +9,8 @@
 //! ```
 //!
 //! `ONLYKEY_SIM_BACKEND` picks the backend, as for the library's
-//! `tests/simulator.rs`, whose simulator fixture this shares.
+//! `tests/simulator.rs`, whose simulator fixture this shares; for `socket`
+//! (macOS), add `--features sim-socket` and set `ONLYKEY_SIM_SOCKET`.
 //!
 //! It is one test, because there is one simulated token: it sets the PIN on
 //! a new token, runs okctl's writing commands in config mode, then restarts

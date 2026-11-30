@@ -28,6 +28,11 @@ serde = ["dep:serde"]
 # Test doubles: a scripted HID transport (`transport::fake`) and a software
 # FIDO authenticator (`fido::fake`), for testing code built on this crate.
 test-util = []
+# The OnlyKey simulator's socket backend as a transport, used while
+# ONLYKEY_SIM_SOCKET names its socket: for the simulator tests where the
+# simulator cannot appear as a USB device (macOS). Unix only; not for
+# release builds.
+sim-socket = []
 
 [dependencies]
 # Challenge confirmation types shared with the agent.

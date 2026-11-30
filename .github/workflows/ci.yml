@@ -48,20 +48,38 @@ jobs:
           RUSTFLAGS: ""
 
   simulator:
-    # The real firmware, built as a Linux program by onlykey-simulator and
-    # attached through UHID, against tests/simulator.rs,
-    # okctl/tests/simulator.rs and okctl/tests/simulator_fido.rs.
-    name: simulator
+    # The real firmware, built as a program by onlykey-simulator, against
+    # tests/simulator.rs, okctl/tests/simulator.rs and
+    # okctl/tests/simulator_fido.rs. On Linux it is attached through UHID and
+    # reached through hidapi like a real OnlyKey; macOS has no way to attach
+    # it as a HID device, so there the tests reach its socket backend through
+    # the `sim-socket` feature.
+    name: simulator (${{ matrix.os }})
     if: >-
       github.event_name == 'push' ||
       github.event.pull_request.head.repo.full_name != github.repository
-    runs-on: ubuntu-latest
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: ubuntu-latest
+            backend: uhid
+            features: ""
+            socket: ""
+          - os: macos-latest
+            backend: socket
+            features: --features sim-socket
+            socket: /tmp/onlykey-sim.sock
     # A run takes about 5 minutes; a stuck simulator should not hold the
     # runner for hours.
     timeout-minutes: 20
     env:
       # Move this to a newer onlykey-simulator commit to test newer firmware.
-      SIMULATOR_REF: 15ac0738b8912769fed6196797bd484131f8321d
+      SIMULATOR_REF: 3fb81020dd4ef6a208472d376948e27a400cb410
+      ONLYKEY_SIM: ${{ github.workspace }}/onlykey-simulator/build/onlykey-sim
+      ONLYKEY_SIM_BACKEND: ${{ matrix.backend }}
+      ONLYKEY_SIM_SOCKET: ${{ matrix.socket }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
@@ -76,10 +94,24 @@ jobs:
       - uses: dtolnay/rust-toolchain@89b12181fb390509a0842a86cc55eeb8eb928c1d # stable
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
       - name: Build the simulator
-        run: make -C onlykey-simulator -j"$(nproc)"
+        if: runner.os == 'Linux'
+        run: make -C onlykey-simulator -j"$(getconf _NPROCESSORS_ONLN)"
+      - name: Build the simulator (macOS, with Homebrew GCC)
+        # The firmware needs GCC's -fpermissive; Apple's cc is clang.
+        if: runner.os == 'macOS'
+        run: |
+          gcc=$(ls "$(brew --prefix)"/bin/gcc-[0-9]* 2>/dev/null | sort -V | tail -n 1)
+          if [ -z "$gcc" ]; then
+            brew install gcc
+            gcc=$(ls "$(brew --prefix)"/bin/gcc-[0-9]* | sort -V | tail -n 1)
+          fi
+          version=${gcc##*-}
+          echo "building with $gcc"
+          make -C onlykey-simulator -j"$(getconf _NPROCESSORS_ONLN)" CC="gcc-$version" CXX="g++-$version"
       - name: Allow UHID and the simulated hidraw nodes
         # No one is logged in on a runner, so the simulator's own udev rule
         # (TAG+="uaccess") would give no access; open them to the runner.
+        if: runner.os == 'Linux'
         run: |
           sudo modprobe uhid
           sudo tee /etc/udev/rules.d/70-onlykey-sim.rules > /dev/null <<'RULES'
@@ -92,28 +124,19 @@ jobs:
           ls -l /dev/uhid
       - name: Test against the simulator
         id: library
-        run: cargo test --test simulator -- --nocapture
-        env:
-          ONLYKEY_SIM: ${{ github.workspace }}/onlykey-simulator/build/onlykey-sim
-          ONLYKEY_SIM_BACKEND: uhid
+        run: cargo test ${{ matrix.features }} --test simulator -- --nocapture
       - name: Test okctl against the simulator
         # Also after the library's test fails, so a run shows both.
         if: ${{ !cancelled() && steps.library.conclusion != 'skipped' }}
-        run: cargo test -p okctl --test simulator -- --nocapture
-        env:
-          ONLYKEY_SIM: ${{ github.workspace }}/onlykey-simulator/build/onlykey-sim
-          ONLYKEY_SIM_BACKEND: uhid
+        run: cargo test -p okctl ${{ matrix.features }} --test simulator -- --nocapture
       - name: Test okctl fido against the simulator
         if: ${{ !cancelled() && steps.library.conclusion != 'skipped' }}
-        run: cargo test -p okctl --test simulator_fido -- --nocapture
-        env:
-          ONLYKEY_SIM: ${{ github.workspace }}/onlykey-simulator/build/onlykey-sim
-          ONLYKEY_SIM_BACKEND: uhid
+        run: cargo test -p okctl ${{ matrix.features }} --test simulator_fido -- --nocapture
       - name: Upload the simulator logs
         if: failure()
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
         with:
-          name: simulator-log
+          name: simulator-log-${{ matrix.os }}
           path: |
             target/tmp/onlykey-sim/sim.log
             target/tmp/okctl-sim/sim.log

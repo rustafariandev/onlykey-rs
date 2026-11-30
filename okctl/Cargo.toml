@@ -11,6 +11,11 @@ readme = "../README.md"
 name = "okctl"
 path = "src/main.rs"
 
+[features]
+# Reach the OnlyKey simulator's socket backend while ONLYKEY_SIM_SOCKET is
+# set, for the simulator tests on macOS (see the library's feature).
+sim-socket = ["onlykey-agent/sim-socket"]
+
 [dependencies]
 onlykey-agent = { path = "..", version = "3.0.0" }
 clap = { version = "4.5", features = ["derive", "env"] }

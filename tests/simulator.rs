@@ -9,9 +9,17 @@
 //! ```
 //!
 //! `ONLYKEY_SIM_BACKEND` picks its backend: `uhid` (the default; needs
-//! `scripts/uhid-setup.sh` once) or `gadget` (needs `scripts/gadget-setup.sh`
-//! once per boot). The test refuses to run while another OnlyKey is
-//! attached, since it could not tell the two apart.
+//! `scripts/uhid-setup.sh` once), `gadget` (needs `scripts/gadget-setup.sh`
+//! once per boot) or `socket`, the only one on macOS, which needs the
+//! `sim-socket` feature and `ONLYKEY_SIM_SOCKET`:
+//!
+//! ```sh
+//! ONLYKEY_SIM=... ONLYKEY_SIM_BACKEND=socket ONLYKEY_SIM_SOCKET=/tmp/oksim.sock \
+//!     cargo test --features sim-socket --test simulator -- --nocapture
+//! ```
+//!
+//! The test refuses to run while another OnlyKey is attached, since it
+//! could not tell the two apart.
 //!
 //! It is one test, because there is one simulated token: it sets up a new
 //! token, loads keys in config mode, then checks every kind of request,

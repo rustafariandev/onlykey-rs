@@ -3,12 +3,20 @@
 //! [`HidTransport`] is the seam between the protocol logic and the USB stack:
 //! [`HidapiTransport`] talks to real hardware, and `fake::ScriptedTransport`
 //! (with the `test-util` feature) replays a scripted exchange in tests.
+//! With the `sim-socket` feature, `HidapiTransport` can also reach the
+//! OnlyKey simulator's socket backend instead of hidapi (see
+//! `sim_socket`), for the simulator tests on macOS.
 
 use crate::protocol::{REPORT_SIZE, Report};
 use hidapi::{DeviceInfo, HidApi, HidDevice, HidError};
 use std::sync::{Mutex, OnceLock};
 use std::time::Duration;
 use thiserror::Error;
+
+#[cfg(all(feature = "sim-socket", unix))]
+mod sim_socket;
+#[cfg(all(feature = "sim-socket", unix))]
+pub use sim_socket::SOCKET_ENV as SIM_SOCKET_ENV;
 
 /// USB vendor/product pairs an OnlyKey may present.
 pub const USB_IDS: [(u16, u16); 2] = [(0x1D50, 0x60FC), (0x16C0, 0x0486)];
@@ -225,6 +233,25 @@ fn is_keyboard_interface(info: &DeviceInfo) -> bool {
 /// order. Devices are only enumerated, never opened, so this works without
 /// permission to use them.
 pub fn list_devices() -> Result<Vec<DeviceEntry>, TransportError> {
+    #[cfg(all(feature = "sim-socket", unix))]
+    if let Some(socket) = sim_socket::socket() {
+        if !sim_socket::present(&socket) {
+            return Ok(Vec::new());
+        }
+        let entry = |kind, iface| DeviceEntry {
+            kind,
+            path: sim_socket::path(&socket, iface),
+            vendor_id: USB_IDS[0].0,
+            product_id: USB_IDS[0].1,
+            manufacturer: Some("CRYPTOTRUST".into()),
+            product: Some("ONLYKEY (simulator)".into()),
+            is_onlykey: true,
+        };
+        return Ok(vec![
+            entry(DeviceKind::OnlyKey, sim_socket::ONLYKEY),
+            entry(DeviceKind::Fido, sim_socket::FIDO),
+        ]);
+    }
     let api = HidapiTransport::refreshed_api()?;
     let entries = HidapiTransport::candidates(&api, |d| classify_info(d).is_some())
         .into_iter()
@@ -321,17 +348,30 @@ fn is_onlykey_fido(usb_id: (u16, u16), (usage_page, usage): (u16, u16)) -> bool 
     usage_page == FIDO_USAGE_PAGE && usage == FIDO_USAGE && USB_IDS.contains(&usb_id)
 }
 
-/// A real OnlyKey reached through hidapi.
+/// A real OnlyKey reached through hidapi (or, with the `sim-socket`
+/// feature and `ONLYKEY_SIM_SOCKET` set, the simulator's socket).
 pub struct HidapiTransport {
-    device: HidDevice,
+    device: Device,
     path: String,
-    /// The same token's keyboard interface, opened on first use.
-    keyboard: Option<HidDevice>,
+}
+
+enum Device {
+    Hid {
+        device: HidDevice,
+        /// The same token's keyboard interface, opened on first use.
+        keyboard: Option<HidDevice>,
+    },
+    #[cfg(all(feature = "sim-socket", unix))]
+    Sim(sim_socket::SimSocket),
 }
 
 impl HidapiTransport {
     /// Enumerate and open the attached OnlyKey's command interface.
     pub fn open() -> Result<Self, TransportError> {
+        #[cfg(all(feature = "sim-socket", unix))]
+        if let Some(socket) = sim_socket::socket() {
+            return Self::open_sim(&socket, sim_socket::ONLYKEY);
+        }
         Self::open_with("OnlyKey", is_command_interface, TransportError::NotFound)
     }
 
@@ -339,6 +379,10 @@ impl HidapiTransport {
     /// Of its interfaces this takes the one the OnlyKey app takes, the
     /// first (see [`HidapiTransport::bootloader_paths`]).
     pub fn open_bootloader() -> Result<Option<Self>, TransportError> {
+        #[cfg(all(feature = "sim-socket", unix))]
+        if sim_socket::socket().is_some() {
+            return Ok(None); // the simulator has no bootloader
+        }
         let api = Self::refreshed_api()?;
         let candidates = Self::candidates(&api, is_bootloader);
         let chosen = choose_bootloaders(
@@ -364,6 +408,10 @@ impl HidapiTransport {
     /// however many HID interfaces it has: the interface
     /// [`HidapiTransport::open_bootloader`] opens. Nothing is opened.
     pub fn bootloader_paths() -> Result<Vec<String>, TransportError> {
+        #[cfg(all(feature = "sim-socket", unix))]
+        if sim_socket::socket().is_some() {
+            return Ok(Vec::new());
+        }
         let api = Self::refreshed_api()?;
         let interfaces = Self::candidates(&api, is_bootloader)
             .into_iter()
@@ -386,6 +434,14 @@ impl HidapiTransport {
     /// Interfaces that cannot be opened are skipped with a warning; if none
     /// opens, the first error is returned.
     pub fn open_all_fido(device: Option<&str>) -> Result<Vec<Self>, TransportError> {
+        #[cfg(all(feature = "sim-socket", unix))]
+        if let Some(socket) = sim_socket::socket() {
+            let path = sim_socket::path(&socket, sim_socket::FIDO);
+            if device.is_some_and(|wanted| !path.contains(wanted)) {
+                return Err(TransportError::NoDevice);
+            }
+            return Ok(vec![Self::open_sim(&socket, sim_socket::FIDO)?]);
+        }
         let named = device.is_some();
         let device = device.map(str::to_owned);
         let filter = move |info: &DeviceInfo| {
@@ -429,6 +485,13 @@ impl HidapiTransport {
     /// Open the FIDO interface at exactly `path`, as [`list_devices`] gives
     /// it; [`TransportError::NoDevice`] when none is there.
     pub fn open_fido_at(path: &str) -> Result<Self, TransportError> {
+        #[cfg(all(feature = "sim-socket", unix))]
+        if let Some(socket) = sim_socket::socket() {
+            if path != sim_socket::path(&socket, sim_socket::FIDO) {
+                return Err(TransportError::NoDevice);
+            }
+            return Self::open_sim(&socket, sim_socket::FIDO);
+        }
         let api = Self::refreshed_api()?;
         let candidates = Self::candidates(&api, |info| {
             info.usage_page() == FIDO_USAGE_PAGE
@@ -439,6 +502,14 @@ impl HidapiTransport {
             return Err(TransportError::NoDevice);
         };
         Self::open_info(&api, info, "FIDO security key")
+    }
+
+    #[cfg(all(feature = "sim-socket", unix))]
+    fn open_sim(socket: &std::path::Path, iface: u8) -> Result<Self, TransportError> {
+        Ok(HidapiTransport {
+            device: Device::Sim(sim_socket::SimSocket::connect(socket, iface)?),
+            path: sim_socket::path(socket, iface),
+        })
     }
 
     /// Open the first enumerated interface matching `filter`.
@@ -474,6 +545,20 @@ impl HidapiTransport {
     }
 
     fn open_info(api: &HidApi, info: &DeviceInfo, label: &str) -> Result<Self, TransportError> {
+        Ok(HidapiTransport {
+            device: Device::Hid {
+                device: Self::open_device(api, info, label)?,
+                keyboard: None,
+            },
+            path: info.path().to_string_lossy().into_owned(),
+        })
+    }
+
+    fn open_device(
+        api: &HidApi,
+        info: &DeviceInfo,
+        label: &str,
+    ) -> Result<HidDevice, TransportError> {
         let path = info.path().to_string_lossy().into_owned();
         let device = match info.open_device(api) {
             Ok(device) => device,
@@ -491,11 +576,7 @@ impl HidapiTransport {
         };
         device.set_blocking_mode(true)?;
         tracing::debug!(%path, "opened {label}");
-        Ok(HidapiTransport {
-            device,
-            path,
-            keyboard: None,
-        })
+        Ok(device)
     }
 
     pub fn path(&self) -> &str {
@@ -506,8 +587,8 @@ impl HidapiTransport {
     /// enumerated ties it to the command interface already open, so it is
     /// opened only while a single OnlyKey is attached, never guessed among
     /// several.
-    fn keyboard(&mut self) -> Result<&HidDevice, TransportError> {
-        if self.keyboard.is_none() {
+    fn keyboard(keyboard: &mut Option<HidDevice>) -> Result<&HidDevice, TransportError> {
+        if keyboard.is_none() {
             let api = Self::refreshed_api()?;
             let candidates = Self::candidates(&api, is_keyboard_interface);
             let info = match candidates.as_slice() {
@@ -515,10 +596,9 @@ impl HidapiTransport {
                 [info] => *info,
                 _ => return Err(TransportError::SeveralKeyboardInterfaces),
             };
-            let opened = Self::open_info(&api, info, "OnlyKey keyboard interface")?;
-            self.keyboard = Some(opened.device);
+            *keyboard = Some(Self::open_device(&api, info, "OnlyKey keyboard interface")?);
         }
-        Ok(self.keyboard.as_ref().expect("opened above"))
+        Ok(keyboard.as_ref().expect("opened above"))
     }
 }
 
@@ -528,12 +608,17 @@ impl HidTransport for HidapiTransport {
     }
 
     fn write_report(&mut self, report: &Report) -> Result<(), TransportError> {
+        let device = match &mut self.device {
+            Device::Hid { device, .. } => device,
+            #[cfg(all(feature = "sim-socket", unix))]
+            Device::Sim(sim) => return sim.write_report(report),
+        };
         // hidapi takes the first byte as the report ID. The device numbers
         // none of its reports, so it is 0: Linux and macOS drop it before
         // sending, and Windows needs it there.
         let mut buf = [0u8; REPORT_SIZE + 1];
         buf[1..].copy_from_slice(report);
-        let written = self.device.write(&buf)?;
+        let written = device.write(&buf)?;
         if written != buf.len() {
             return Err(TransportError::ShortWrite(written.saturating_sub(1)));
         }
@@ -541,9 +626,14 @@ impl HidTransport for HidapiTransport {
     }
 
     fn read_report(&mut self, timeout: Duration) -> Result<Option<Report>, TransportError> {
+        let device = match &mut self.device {
+            Device::Hid { device, .. } => device,
+            #[cfg(all(feature = "sim-socket", unix))]
+            Device::Sim(sim) => return sim.read_report(timeout),
+        };
         let mut buf = [0u8; REPORT_SIZE];
         let millis = timeout.as_millis().clamp(1, i32::MAX as u128) as i32;
-        let n = self.device.read_timeout(&mut buf, millis)?;
+        let n = device.read_timeout(&mut buf, millis)?;
         if n == REPORT_SIZE {
             Ok(Some(buf))
         } else {
@@ -555,16 +645,26 @@ impl HidTransport for HidapiTransport {
     }
 
     fn write_feature(&mut self, report: &FeatureReport) -> Result<(), TransportError> {
+        let keyboard = match &mut self.device {
+            Device::Hid { keyboard, .. } => keyboard,
+            #[cfg(all(feature = "sim-socket", unix))]
+            Device::Sim(sim) => return sim.write_feature(report),
+        };
         // Report ID 0 first, as for output reports: the keyboard numbers none.
         let mut buf = [0u8; FEATURE_REPORT_SIZE + 1];
         buf[1..].copy_from_slice(report);
-        self.keyboard()?.send_feature_report(&buf)?;
+        Self::keyboard(keyboard)?.send_feature_report(&buf)?;
         Ok(())
     }
 
     fn read_feature(&mut self) -> Result<FeatureReport, TransportError> {
+        let keyboard = match &mut self.device {
+            Device::Hid { keyboard, .. } => keyboard,
+            #[cfg(all(feature = "sim-socket", unix))]
+            Device::Sim(sim) => return sim.read_feature(),
+        };
         let mut buf = [0u8; FEATURE_REPORT_SIZE + 1];
-        let n = self.keyboard()?.get_feature_report(&mut buf)?;
+        let n = Self::keyboard(keyboard)?.get_feature_report(&mut buf)?;
         // hidapi counts the report ID, which it leaves in buf[0].
         if n < buf.len() {
             return Err(TransportError::ShortFeature(n.saturating_sub(1)));
