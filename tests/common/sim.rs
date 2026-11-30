@@ -38,6 +38,12 @@ const READY: &str = "firmware ready";
 /// given [`OLD_BOOT`] instead.
 const BOOT_LIMIT: Duration = Duration::from_secs(90);
 const OLD_BOOT: Duration = Duration::from_secs(8);
+/// What the simulator logs when an unlock is over: after the PIN is
+/// accepted the firmware pushes UNLOCKED, fades the LED, answers requests
+/// for 200 ms and then drops what else has arrived, so a request sent
+/// before this line can be lost (several times as long on macOS).
+const UNLOCKED: &str = "unlocked: USB input wiped";
+const OLD_UNLOCK: Duration = Duration::from_secs(2);
 
 pub type Stdin = Arc<Mutex<ChildStdin>>;
 
@@ -102,10 +108,14 @@ impl Sim {
         sim
     }
 
-    fn ready_lines(&self) -> usize {
+    fn log_lines(&self, line: &str) -> usize {
         std::fs::read_to_string(self.state.join("sim.log"))
-            .map(|log| log.matches(READY).count())
+            .map(|log| log.matches(line).count())
             .unwrap_or(0)
+    }
+
+    fn ready_lines(&self) -> usize {
+        self.log_lines(READY)
     }
 
     fn spawn(&mut self) {
@@ -193,21 +203,14 @@ impl Sim {
     /// Enter the PIN. Only on a locked token: on an unlocked one the digits
     /// would press the button slots, which type.
     pub fn unlock(&self) {
+        let before = self.log_lines(UNLOCKED);
+        let pressed = Instant::now();
         self.press(PIN);
-        // The token drops what arrives just after the PIN is entered.
-        sleep(Duration::from_secs(2));
-        // Entering it can take longer on a slow runner; ask until the token
-        // no longer says it is locked (never pressing again: an unlocked
-        // token types).
+        // A simulator that has never logged UNLOCKED predates the line: give
+        // it the old fixed time.
+        let old = before == 0 && self.log_lines(READY) == 0;
         wait_until("the token to unlock", Duration::from_secs(30), || {
-            let unlocked = matches!(
-                OnlyKey::open_with_timeouts(Timeouts::default()),
-                Ok(ok) if *ok.status() != DeviceStatus::Locked
-            );
-            if !unlocked {
-                sleep(Duration::from_millis(750));
-            }
-            unlocked
+            self.log_lines(UNLOCKED) > before || (old && pressed.elapsed() >= OLD_UNLOCK)
         });
     }
 

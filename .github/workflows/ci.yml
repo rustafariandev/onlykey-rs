@@ -76,7 +76,7 @@ jobs:
     timeout-minutes: 20
     env:
       # Move this to a newer onlykey-simulator commit to test newer firmware.
-      SIMULATOR_REF: 53a6b2f8299efbe3dac0235f06bae916094b6926
+      SIMULATOR_REF: 6730b2f478191ee420fdcd31a56ce201e5372faa
       ONLYKEY_SIM: ${{ github.workspace }}/onlykey-simulator/build/onlykey-sim
       ONLYKEY_SIM_BACKEND: ${{ matrix.backend }}
       ONLYKEY_SIM_SOCKET: ${{ matrix.socket }}
