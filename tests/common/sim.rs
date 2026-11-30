@@ -30,8 +30,14 @@ use std::thread::sleep;
 use std::time::{Duration, Instant};
 
 pub const PIN: &str = "1234561";
-/// The firmware ignores buttons during its start-up touch calibration.
-const BOOT: Duration = Duration::from_secs(8);
+/// The firmware ignores buttons during its start-up touch calibration,
+/// which ends when the simulator logs this. It takes about 1.5 s on Linux
+/// and several times that on a macOS runner, whose sleeps overshoot.
+const READY: &str = "firmware ready";
+/// How long to wait for [`READY`]; a simulator older than that line is
+/// given [`OLD_BOOT`] instead.
+const BOOT_LIMIT: Duration = Duration::from_secs(90);
+const OLD_BOOT: Duration = Duration::from_secs(8);
 
 pub type Stdin = Arc<Mutex<ChildStdin>>;
 
@@ -96,7 +102,15 @@ impl Sim {
         sim
     }
 
+    fn ready_lines(&self) -> usize {
+        std::fs::read_to_string(self.state.join("sim.log"))
+            .map(|log| log.matches(READY).count())
+            .unwrap_or(0)
+    }
+
     fn spawn(&mut self) {
+        let ready_before = self.ready_lines();
+        let started = Instant::now();
         let log = File::options()
             .create(true)
             .append(true)
@@ -120,7 +134,20 @@ impl Sim {
             Duration::from_secs(30),
             onlykey_attached,
         );
-        sleep(BOOT);
+        // Wait for this start's READY line. A simulator that has never
+        // logged one predates it: give it the old fixed time.
+        wait_until(
+            "the simulated firmware to finish starting",
+            BOOT_LIMIT,
+            || {
+                let ready = self.ready_lines();
+                ready > ready_before || (ready == 0 && started.elapsed() >= OLD_BOOT)
+            },
+        );
+        eprintln!(
+            "simulator: firmware started in {:.1} s",
+            started.elapsed().as_secs_f64()
+        );
     }
 
     pub fn stop(&mut self) {
@@ -169,6 +196,19 @@ impl Sim {
         self.press(PIN);
         // The token drops what arrives just after the PIN is entered.
         sleep(Duration::from_secs(2));
+        // Entering it can take longer on a slow runner; ask until the token
+        // no longer says it is locked (never pressing again: an unlocked
+        // token types).
+        wait_until("the token to unlock", Duration::from_secs(30), || {
+            let unlocked = matches!(
+                OnlyKey::open_with_timeouts(Timeouts::default()),
+                Ok(ok) if *ok.status() != DeviceStatus::Locked
+            );
+            if !unlocked {
+                sleep(Duration::from_millis(750));
+            }
+            unlocked
+        });
     }
 
     /// Hold button 6, then enter the PIN again, as the token asks.
