@@ -38,12 +38,22 @@ jobs:
         run: cargo fmt --all -- --check
       - name: Clippy
         run: cargo clippy --workspace --all-targets -- -D warnings
+      - name: Clippy, with the simulator's socket transport
+        # The sim-socket feature is Unix only and the simulator job builds
+        # only its test binaries, so lint and unit test it here too.
+        if: runner.os != 'Windows'
+        run: cargo clippy --workspace --all-targets --features onlykey-agent/sim-socket,okctl/sim-socket -- -D warnings
       - name: Windows OpenSSH
         if: runner.os == 'Windows'
         shell: pwsh
         run: ./.github/scripts/windows-openssh.ps1
       - name: Test
         run: cargo test --workspace
+        env:
+          RUSTFLAGS: ""
+      - name: Test the simulator's socket transport
+        if: runner.os != 'Windows'
+        run: cargo test --features sim-socket --lib transport::sim_socket
         env:
           RUSTFLAGS: ""
 

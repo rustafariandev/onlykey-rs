@@ -34,16 +34,13 @@ pub const PIN: &str = "1234561";
 /// which ends when the simulator logs this. It takes about 1.5 s on Linux
 /// and several times that on a macOS runner, whose sleeps overshoot.
 const READY: &str = "firmware ready";
-/// How long to wait for [`READY`]; a simulator older than that line is
-/// given [`OLD_BOOT`] instead.
+/// How long to wait for [`READY`]. onlykey-simulator logs it since 6730b2f.
 const BOOT_LIMIT: Duration = Duration::from_secs(90);
-const OLD_BOOT: Duration = Duration::from_secs(8);
 /// What the simulator logs when an unlock is over: after the PIN is
 /// accepted the firmware pushes UNLOCKED, fades the LED, answers requests
 /// for 200 ms and then drops what else has arrived, so a request sent
 /// before this line can be lost (several times as long on macOS).
 const UNLOCKED: &str = "unlocked: USB input wiped";
-const OLD_UNLOCK: Duration = Duration::from_secs(2);
 
 pub type Stdin = Arc<Mutex<ChildStdin>>;
 
@@ -144,15 +141,12 @@ impl Sim {
             Duration::from_secs(30),
             onlykey_attached,
         );
-        // Wait for this start's READY line. A simulator that has never
-        // logged one predates it: give it the old fixed time.
+        // Wait for this start's READY line.
         wait_until(
-            "the simulated firmware to finish starting",
+            "the simulated firmware to log \"firmware ready\" \
+             (onlykey-simulator 6730b2f or later logs it)",
             BOOT_LIMIT,
-            || {
-                let ready = self.ready_lines();
-                ready > ready_before || (ready == 0 && started.elapsed() >= OLD_BOOT)
-            },
+            || self.ready_lines() > ready_before,
         );
         eprintln!(
             "simulator: firmware started in {:.1} s",
@@ -204,13 +198,9 @@ impl Sim {
     /// would press the button slots, which type.
     pub fn unlock(&self) {
         let before = self.log_lines(UNLOCKED);
-        let pressed = Instant::now();
         self.press(PIN);
-        // A simulator that has never logged UNLOCKED predates the line: give
-        // it the old fixed time.
-        let old = before == 0 && self.log_lines(READY) == 0;
         wait_until("the token to unlock", Duration::from_secs(30), || {
-            self.log_lines(UNLOCKED) > before || (old && pressed.elapsed() >= OLD_UNLOCK)
+            self.log_lines(UNLOCKED) > before
         });
     }
 

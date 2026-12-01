@@ -22,6 +22,9 @@ use std::os::unix::net::UnixStream;
 use std::path::PathBuf;
 use std::time::{Duration, Instant};
 
+/// How long [`SimSocket::read_feature`] waits for the simulator's answer.
+const FEATURE_TIMEOUT: Duration = Duration::from_secs(2);
+
 /// The environment variable naming the simulator's socket.
 pub const SOCKET_ENV: &str = "ONLYKEY_SIM_SOCKET";
 
@@ -61,6 +64,8 @@ pub(crate) struct SimSocket {
     buf: Vec<u8>,
     /// IN reports for `iface` read while waiting for a feature report.
     pending: VecDeque<Vec<u8>>,
+    /// How long [`SimSocket::read_feature`] waits; shorter in tests.
+    feature_timeout: Duration,
 }
 
 fn io_error(e: std::io::Error) -> TransportError {
@@ -82,12 +87,18 @@ impl SimSocket {
             },
             _ => io_error(e),
         })?;
+        // A simulator whose firmware has stopped reading would otherwise
+        // hang a write once the socket's buffer fills.
+        stream
+            .set_write_timeout(Some(Duration::from_secs(5)))
+            .map_err(io_error)?;
         tracing::debug!(socket = %socket.display(), iface, "connected to the simulator");
         Ok(SimSocket {
             stream,
             iface,
             buf: Vec::new(),
             pending: VecDeque::new(),
+            feature_timeout: FEATURE_TIMEOUT,
         })
     }
 
@@ -97,7 +108,13 @@ impl SimSocket {
         msg.extend_from_slice(&len.to_le_bytes());
         msg.extend_from_slice(&[kind, iface]);
         msg.extend_from_slice(payload);
-        self.stream.write_all(&msg).map_err(io_error)
+        self.stream.write_all(&msg).map_err(|e| match e.kind() {
+            ErrorKind::WouldBlock | ErrorKind::TimedOut => io_error(std::io::Error::new(
+                ErrorKind::TimedOut,
+                "the simulator stopped reading",
+            )),
+            _ => io_error(e),
+        })
     }
 
     /// A whole message from the bytes read so far, if there is one.
@@ -194,11 +211,20 @@ impl SimSocket {
     }
 
     pub(crate) fn read_feature(&mut self) -> Result<FeatureReport, TransportError> {
+        // Drop the answer to an earlier request that timed out, if it has
+        // come since, so it cannot answer this one.
+        while self
+            .wait_for(b'F', KEYBOARD, Instant::now() + Duration::from_millis(1))?
+            .is_some()
+        {}
         self.send(b'G', KEYBOARD, &[])?;
-        let deadline = Instant::now() + Duration::from_secs(2);
-        let payload = self
-            .wait_for(b'F', KEYBOARD, deadline)?
-            .ok_or(TransportError::ShortFeature(0))?;
+        let deadline = Instant::now() + self.feature_timeout;
+        let payload = self.wait_for(b'F', KEYBOARD, deadline)?.ok_or_else(|| {
+            io_error(std::io::Error::new(
+                ErrorKind::TimedOut,
+                "the simulator did not answer a feature report request",
+            ))
+        })?;
         <FeatureReport>::try_from(payload.as_slice())
             .map_err(|_| TransportError::ShortFeature(payload.len().min(FEATURE_REPORT_SIZE)))
     }
@@ -254,6 +280,34 @@ mod tests {
         );
         assert_eq!(s.read_report(Duration::from_secs(1)).unwrap(), None);
         assert_eq!(s.read_report(Duration::from_millis(20)).unwrap(), None);
+        sim.join().unwrap();
+    }
+
+    #[test]
+    fn a_late_feature_report_does_not_answer_the_next_request() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("s");
+        let listener = UnixListener::bind(&path).unwrap();
+        let sim = std::thread::spawn(move || {
+            let (mut c, _) = listener.accept().unwrap();
+            let mut get = [0u8; 4];
+            c.read_exact(&mut get).unwrap();
+            assert_eq!(get, [2, 0, b'G', KEYBOARD]);
+            // Answer only after the request has timed out.
+            std::thread::sleep(Duration::from_millis(300));
+            c.write_all(&framed(b'F', KEYBOARD, &[1; 8])).unwrap();
+            c.read_exact(&mut get).unwrap();
+            assert_eq!(get, [2, 0, b'G', KEYBOARD]);
+            c.write_all(&framed(b'F', KEYBOARD, &[2; 8])).unwrap();
+            std::thread::sleep(Duration::from_millis(200));
+        });
+        let mut s = SimSocket::connect(&path, ONLYKEY).unwrap();
+        s.feature_timeout = Duration::from_millis(100);
+        let err = s.read_feature().unwrap_err();
+        assert!(err.to_string().contains("did not answer"), "{err}");
+        std::thread::sleep(Duration::from_millis(400));
+        s.feature_timeout = Duration::from_secs(2);
+        assert_eq!(s.read_feature().unwrap(), [2; 8]);
         sim.join().unwrap();
     }
 
