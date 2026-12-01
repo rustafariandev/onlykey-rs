@@ -92,8 +92,7 @@ Also for Phase 2, found while moving `key load`:
 The simulator tests (`tests/simulator.rs`, `tests/simulator_pqc.rs`,
 `okctl/tests/simulator.rs`, `okctl/tests/simulator_fido.rs`) run in CI on
 both Linux and macOS, against a pinned onlykey-simulator commit
-(`SIMULATOR_REF` in `.github/workflows/ci.yml`; CI runs all but the PQC
-test).
+(`SIMULATOR_REF` in `.github/workflows/ci.yml`).
 
 - **Linux** attaches the simulator through UHID, and the tests reach it
   through hidapi like a real OnlyKey.

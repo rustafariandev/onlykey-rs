@@ -49,8 +49,8 @@ jobs:
 
   simulator:
     # The real firmware, built as a program by onlykey-simulator, against
-    # tests/simulator.rs, okctl/tests/simulator.rs and
-    # okctl/tests/simulator_fido.rs. On Linux it is attached through UHID and
+    # tests/simulator.rs, tests/simulator_pqc.rs, okctl/tests/simulator.rs
+    # and okctl/tests/simulator_fido.rs. On Linux it is attached through UHID and
     # reached through hidapi like a real OnlyKey; macOS has no way to attach
     # it as a HID device, so there the tests reach its socket backend through
     # the `sim-socket` feature.
@@ -125,6 +125,9 @@ jobs:
       - name: Test against the simulator
         id: library
         run: cargo test ${{ matrix.features }} --test simulator -- --nocapture
+      - name: Test composite PQC keys against the simulator
+        if: ${{ !cancelled() && steps.library.conclusion != 'skipped' }}
+        run: cargo test ${{ matrix.features }} --test simulator_pqc -- --nocapture
       - name: Test okctl against the simulator
         # Also after the library's test fails, so a run shows both.
         if: ${{ !cancelled() && steps.library.conclusion != 'skipped' }}
@@ -139,5 +142,6 @@ jobs:
           name: simulator-log-${{ matrix.os }}
           path: |
             target/tmp/onlykey-sim/sim.log
+            target/tmp/onlykey-sim-pqc/sim.log
             target/tmp/okctl-sim/sim.log
             target/tmp/okctl-fido-sim/sim.log
